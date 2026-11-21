@@ -33,7 +33,7 @@ from api.config import settings
 from api.gateway import ChatBodyLimitMiddleware
 from api.base import Base
 from api.db import check_db_connection, engine, get_db
-from api.routers import auth, feedback, knowledge, paths, sessions, tasks, topics
+from api.routers import auth, feedback, knowledge, paths, plan_drafts, sessions, tasks, topics
 
 logger = logging.getLogger(__name__)
 
@@ -131,6 +131,7 @@ app.include_router(tasks.router)
 app.include_router(auth.router)
 app.include_router(feedback.router)
 app.include_router(knowledge.router)
+app.include_router(plan_drafts.router)
 app.include_router(sessions.router)
 
 
