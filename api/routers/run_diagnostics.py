@@ -3,13 +3,17 @@
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.auth import get_current_user
 from api.chat_storage import owned_session
 from api.db import get_db
-from api.models import AgentRun, ChatMessage, ChatRunEvent, ChatSession, GatewayModelCall, GatewayUsageEvent
+from api.models import (
+    AgentRun, ChatMessage, ChatRunEvent, ChatSession, GatewayBudgetAccount,
+    GatewayBudgetAdjustment, GatewayBudgetReservation, GatewayModelCall,
+    GatewayUsageEvent,
+)
 from api.routers.sessions import owner_id
 from api.usage_storage import summarize_run_usage
 
@@ -78,6 +82,46 @@ async def request_diagnostics(
         receipts_by_call[receipt.call_id].append(receipt)
     summary, selected_by_call = summarize_run_usage(calls, receipts)
 
+    budget_data = None
+    # M4 迁移尚未执行的旧部署仍可使用原有诊断接口。
+    budget_schema_exists = (db.get_bind().dialect.name != "postgresql" or bool(
+        await db.scalar(text("SELECT to_regclass('public.gateway_budget_reservations')"))
+    ))
+    if budget_schema_exists:
+        reservation = await db.scalar(select(GatewayBudgetReservation).where(
+            GatewayBudgetReservation.run_id == run.id,
+        ))
+        if reservation is not None:
+            account = await db.scalar(select(GatewayBudgetAccount).where(
+                GatewayBudgetAccount.id == reservation.account_id,
+                GatewayBudgetAccount.owner_id == owner,
+            ))
+            if account is None:
+                raise RuntimeError("预算预留引用的账户不存在或归属错误")
+            adjustments = (await db.scalars(select(GatewayBudgetAdjustment).where(
+                GatewayBudgetAdjustment.reservation_id == reservation.id,
+            ).order_by(GatewayBudgetAdjustment.created_at, GatewayBudgetAdjustment.id))).all()
+            # 金额用字符串返回，避免 JSON 浮点误差；不暴露其他用户的账户或调用正文。
+            budget_data = {
+                "status": reservation.status,
+                "reserved_amount": str(reservation.reserved_amount),
+                "confirmed_cost": (str(reservation.confirmed_cost)
+                                   if reservation.confirmed_cost is not None else None),
+                "currency": account.currency,
+                "budget_date": account.budget_date.isoformat(),
+                "account": {
+                    "limit": str(account.limit_amount),
+                    "spent": str(account.spent_amount),
+                    "reserved": str(account.reserved_amount),
+                },
+                "adjustments": [{
+                    "previous_cost": str(row.previous_cost),
+                    "confirmed_cost": str(row.confirmed_cost),
+                    "delta": str(row.delta),
+                    "created_at": _iso(row.created_at),
+                } for row in adjustments],
+            }
+
     call_data = []
     for call in calls:
         events = receipts_by_call[call.id]
@@ -119,6 +163,7 @@ async def request_diagnostics(
             "summary": step.summary, "created_at": _iso(step.created_at),
         } for step in steps],
         "calls": call_data,
+        "budget": budget_data,
         "summary": {
             "call_count": summary.call_count,
             "priced_call_count": summary.priced_call_count,

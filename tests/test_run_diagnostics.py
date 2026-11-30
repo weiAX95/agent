@@ -14,8 +14,9 @@ from api.auth import get_current_user
 from api.base import Base
 from api.db import get_db
 from api.models import (
-    ChatMessage, ChatRunEvent, ChatSession, GatewayModelCall, GatewayPriceVersion,
-    GatewayUsageEvent, User,
+    ChatMessage, ChatRunEvent, ChatSession, GatewayBudgetAccount,
+    GatewayBudgetAdjustment, GatewayBudgetReservation, GatewayModelCall,
+    GatewayPriceVersion, GatewayUsageEvent, User,
 )
 from api.routers.run_diagnostics import recent_router, router
 from api.run_storage import new_run
@@ -142,7 +143,37 @@ class RunDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                          str(self.corrected_event_id))
         self.assertEqual(data["summary"]["unknown_cost_call_count"], 1)
         self.assertEqual(Decimal(data["summary"]["costs_by_currency"]["USD"]), Decimal("3"))
+        self.assertIsNone(data["budget"])
         self.assertNotIn("private prompt", response.text)
+
+    async def test_owner_sees_budget_reservation_and_adjustments(self):
+        async with self.sessions() as db:
+            account = GatewayBudgetAccount(
+                id=uuid.uuid4(), owner_id=self.owner, currency="USD",
+                budget_date=datetime.now(UTC).date(), limit_amount=Decimal("10"),
+                spent_amount=Decimal("3"), reserved_amount=Decimal("0"),
+            )
+            db.add(account)
+            await db.flush()
+            reservation = GatewayBudgetReservation(
+                id=uuid.uuid4(), run_id=self.run_id, account_id=account.id,
+                reserved_amount=Decimal("7"), status="settled",
+                confirmed_cost=Decimal("3"),
+            )
+            db.add(reservation)
+            await db.flush()
+            db.add(GatewayBudgetAdjustment(
+                id=uuid.uuid4(), reservation_id=reservation.id,
+                previous_cost=Decimal("0"), confirmed_cost=Decimal("3"),
+                delta=Decimal("3"),
+            ))
+            await db.commit()
+        data = (await self.get_diagnostics()).json()["data"]["budget"]
+        self.assertEqual((data["status"], data["reserved_amount"],
+                          data["confirmed_cost"]), ("settled", "7.000000000000", "3.000000000000"))
+        self.assertEqual(data["account"]["spent"], "3.000000000000")
+        self.assertEqual(data["adjustments"][0]["delta"], "3.000000000000")
+        self.assertNotIn(str(self.other), str(data))
 
     async def test_other_user_and_missing_request_are_hidden(self):
         self.app.dependency_overrides[get_current_user] = lambda: {"user_id": str(self.other)}
