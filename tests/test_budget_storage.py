@@ -9,6 +9,8 @@ from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from api.base import Base
+from api.budget_accounts import provision_budget_account
+from api.budget_reconciliation import list_budget_candidates, reconcile_budget_batch
 from api.budget_storage import (
     BudgetNotConfigured, reserve_run_budget, settle_run_budget_from_usage,
 )
@@ -23,6 +25,10 @@ from api.usage_storage import record_usage_receipt, start_model_call
 from src.agent.budget_policy import BudgetExceeded
 from src.agent.run_policy import RunLimits, RunStatus
 from src.agent.usage_pricing import TokenUsage
+from tools.reconcile_gateway_budgets import parse_args, run_command
+from tools.provision_gateway_budget import (
+    parse_args as provision_args, run_command as provision_command,
+)
 
 
 class BudgetStorageTests(unittest.IsolatedAsyncioTestCase):
@@ -233,6 +239,20 @@ class BudgetStorageTests(unittest.IsolatedAsyncioTestCase):
             account = await db.get(GatewayBudgetAccount, account_id)
             self.assertEqual((account.spent_amount, account.reserved_amount),
                              (Decimal("0"), Decimal("7")))
+        other_run = await self.add_run()
+        async with self.sessions() as db:
+            await reserve_run_budget(db, other_run, self.owner, "USD", self.today,
+                                     Decimal("1"))
+            await transition_run(db, other_run, RunStatus.CREATED, RunStatus.RUNNING)
+            await transition_run(db, other_run, RunStatus.RUNNING, RunStatus.SUCCEEDED)
+            await db.commit()
+        batch = await reconcile_budget_batch(self.sessions, apply=True)
+        self.assertEqual((batch.scanned, batch.settled, batch.failed_run_ids),
+                         (2, 1, (run_id,)))
+        async with self.sessions() as db:
+            account = await db.get(GatewayBudgetAccount, account_id)
+            self.assertEqual((account.spent_amount, account.reserved_amount),
+                             (Decimal("0"), Decimal("7")))
 
     async def test_run_admission_reserves_and_releases_on_terminal(self):
         class Redis:
@@ -278,3 +298,86 @@ class BudgetStorageTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(BudgetNotConfigured):
                 await admission.admit(db, run_id, self.owner, 60)
             self.assertEqual(redis.releases, 1)
+
+    async def test_reconciliation_batch_handles_unknown_late_and_corrected_receipts(self):
+        account_id = await self.add_account()
+        first_run, second_run = await self.add_run(), await self.add_run()
+        async with self.sessions() as db:
+            db.add(GatewayPriceVersion(
+                id="reconcile-usd", provider="test", model="reconcile",
+                currency="USD", input_per_million=Decimal("1"),
+                output_per_million=Decimal("0"), cached_input_per_million=Decimal("0"),
+                effective_at=datetime.now(UTC),
+            ))
+            await db.flush()
+            await reserve_run_budget(db, first_run, self.owner, "USD", self.today, Decimal("3"))
+            await reserve_run_budget(db, second_run, self.owner, "USD", self.today, Decimal("3"))
+            call = await start_model_call(db, first_run, self.owner, "test", "reconcile")
+            await transition_run(db, first_run, RunStatus.CREATED, RunStatus.RUNNING)
+            await transition_run(db, first_run, RunStatus.RUNNING, RunStatus.CANCELLED)
+            await db.commit()
+
+        preview = await run_command(self.engine, parse_args([]))
+        self.assertEqual((preview["scanned"], preview["settled"]), (1, 0))
+        first = await reconcile_budget_batch(self.sessions, apply=True)
+        self.assertEqual((first.scanned, first.pending, first.settled), (1, 1, 0))
+        async with self.sessions() as db:
+            self.assertEqual((await db.get(GatewayBudgetAccount, account_id)).reserved_amount,
+                             Decimal("6"))
+            await record_usage_receipt(db, call.id, "late", "cancelled",
+                                       TokenUsage(2_000_000, 0, 0), "provider")
+            await db.commit()
+
+        second = await reconcile_budget_batch(self.sessions, apply=True)
+        repeated = await reconcile_budget_batch(self.sessions, apply=True)
+        self.assertEqual((second.settled, repeated.settled), (1, 1))
+        async with self.sessions() as db:
+            account = await db.get(GatewayBudgetAccount, account_id)
+            self.assertEqual((account.spent_amount, account.reserved_amount),
+                             (Decimal("2"), Decimal("3")))
+            self.assertEqual(len((await db.scalars(select(GatewayBudgetAdjustment))).all()), 1)
+            await record_usage_receipt(db, call.id, "correction", "cancelled",
+                                       TokenUsage(3_000_000, 0, 0), "provider")
+            await db.commit()
+        await reconcile_budget_batch(self.sessions, apply=True)
+        async with self.sessions() as db:
+            account = await db.get(GatewayBudgetAccount, account_id)
+            self.assertEqual((account.spent_amount, account.reserved_amount),
+                             (Decimal("3"), Decimal("3")))
+            self.assertEqual(len((await db.scalars(select(GatewayBudgetAdjustment))).all()), 2)
+            with self.assertRaises(ValueError):
+                await list_budget_candidates(db, limit=0)
+
+    def test_reconciliation_watch_requires_apply(self):
+        with self.assertRaises(SystemExit):
+            parse_args(["--watch"])
+
+    async def test_account_provision_is_idempotent_and_preserves_existing_limit(self):
+        args = provision_args([
+            "--owner-id", str(self.owner), "--currency", "USD",
+            "--date", self.today.isoformat(), "--limit", "10",
+        ])
+        preview = await provision_command(self.engine, args)
+        self.assertEqual(preview["action"], "create")
+        async with self.sessions() as db:
+            first = await provision_budget_account(
+                db, self.owner, "USD", self.today, Decimal("10"),
+            )
+            await db.commit()
+        args.apply = True
+        applied = await provision_command(self.engine, args)
+        self.assertEqual(applied["account_id"], str(first.id))
+        async with self.sessions() as db:
+            with self.assertRaisesRegex(ValueError, "不同额度"):
+                await provision_budget_account(
+                    db, self.owner, "USD", self.today, Decimal("20"),
+                )
+            with self.assertRaisesRegex(ValueError, "不存在"):
+                await provision_budget_account(
+                    db, uuid.uuid4(), "USD", self.today, Decimal("10"),
+                )
+            await db.rollback()
+            existing = await db.get(GatewayBudgetAccount, first.id)
+            self.assertEqual(existing.limit_amount, Decimal("10"))
+            rows = (await db.scalars(select(GatewayBudgetAccount))).all()
+            self.assertEqual(len(rows), 1)

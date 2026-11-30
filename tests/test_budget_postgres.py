@@ -14,6 +14,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from api.budget_storage import reserve_run_budget, settle_run_budget_from_usage
+from api.budget_accounts import provision_budget_account
 from api.models import (
     AgentRun, ChatMessage, ChatSession, GatewayBudgetAccount,
     GatewayBudgetAdjustment, GatewayBudgetReservation, GatewayModelCall,
@@ -173,5 +174,23 @@ class BudgetPostgresTests(unittest.IsolatedAsyncioTestCase):
                                          (Decimal("2"), Decimal("0")))
                 finally:
                     await redis.aclose()
+
+            # 两个 Worker 同时为新用户建当日账户，只能得到同一行。
+            new_owner = uuid.uuid4()
+            async with sessions() as db:
+                db.add(User(id=new_owner, username=f"m4-provision-{new_owner}",
+                            hashed_password="test"))
+                await db.commit()
+
+            async def provision():
+                async with sessions() as db:
+                    account = await provision_budget_account(
+                        db, new_owner, "USD", today, Decimal("10"),
+                    )
+                    await db.commit()
+                    return account.id
+
+            provisioned = await asyncio.gather(provision(), provision())
+            self.assertEqual(provisioned[0], provisioned[1])
         finally:
             await engine.dispose()
