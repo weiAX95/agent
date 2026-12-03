@@ -27,13 +27,22 @@ from src.agent.main import build_agent, chat_stream, close_agent_resources
 from src.agent.model_gateway import available_profiles, default_profile_name
 
 from api.auth import get_current_user
+from api.base import Base
 from api.chat_storage import begin_turn, owned_session, session_execution_lock
 from api.chat_stream import ChatRequest, persisted_chat_response
 from api.config import settings
-from api.gateway import ChatBodyLimitMiddleware
-from api.base import Base
 from api.db import check_db_connection, engine, get_db
-from api.routers import auth, feedback, knowledge, paths, plan_drafts, sessions, tasks, topics
+from api.gateway import ChatBodyLimitMiddleware
+from api.routers import (
+    auth,
+    feedback,
+    knowledge,
+    paths,
+    plan_drafts,
+    sessions,
+    tasks,
+    topics,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -62,14 +71,18 @@ async def lifespan(app: FastAPI):
                 {"lock_id": CHECKPOINT_SETUP_LOCK_ID},
             )
             await conn.run_sync(Base.metadata.create_all)
-            await conn.execute(text(
-                "ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS "
-                "model_profile VARCHAR(32) NOT NULL DEFAULT 'default'"
-            ))
+            await conn.execute(
+                text(
+                    "ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS "
+                    "model_profile VARCHAR(32) NOT NULL DEFAULT 'default'"
+                )
+            )
             if "default" not in {item["id"] for item in profiles}:
                 await conn.execute(
-                    text("UPDATE chat_messages SET model_profile = :profile "
-                         "WHERE model_profile = 'default'"),
+                    text(
+                        "UPDATE chat_messages SET model_profile = :profile "
+                        "WHERE model_profile = 'default'"
+                    ),
                     {"profile": default_profile},
                 )
             pool = AsyncConnectionPool(
@@ -109,7 +122,9 @@ async def lifespan(app: FastAPI):
         for profile in profiles:
             name = profile["id"]
             if name != default_profile:
-                app.state.agents[name] = build_agent(checkpointer, name, initialize=False)
+                app.state.agents[name] = build_agent(
+                    checkpointer, name, initialize=False
+                )
         yield
     finally:
         if lock_pool is not None:
@@ -137,12 +152,17 @@ app.include_router(sessions.router)
 
 @app.get("/api/models")
 async def list_model_profiles(
-    request: Request, current_user: dict = Depends(get_current_user),
+    request: Request,
+    current_user: dict = Depends(get_current_user),
 ):
-    return {"code": 0, "data": {
-        "items": request.app.state.model_profiles,
-        "default": request.app.state.default_model_profile,
-    }, "message": "ok"}
+    return {
+        "code": 0,
+        "data": {
+            "items": request.app.state.model_profiles,
+            "default": request.app.state.default_model_profile,
+        },
+        "message": "ok",
+    }
 
 
 bearer = HTTPBearer(auto_error=False)
@@ -160,7 +180,9 @@ async def get_chat_turn(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    profile = request.model_profile or getattr(http_request.app.state, "default_model_profile", "default")
+    profile = request.model_profile or getattr(
+        http_request.app.state, "default_model_profile", "default"
+    )
     agents = getattr(http_request.app.state, "agents", None)
     if agents is not None and profile not in agents:
         raise HTTPException(422, "模型档位不存在")
@@ -201,9 +223,13 @@ async def chat_api(
 ):
     # Request-scoped dependency retains the execution lock until SSE closes.
     return persisted_chat_response(
-        turn, getattr(http_request.app.state, "agents", {}).get(
+        turn,
+        getattr(http_request.app.state, "agents", {}).get(
             turn.model_profile, http_request.app.state.agent
-        ), chat_stream, _usage_payload, turn.model_profile,
+        ),
+        chat_stream,
+        _usage_payload,
+        turn.model_profile,
     )
 
 

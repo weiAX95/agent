@@ -4,7 +4,6 @@ import json
 import logging
 import uuid
 
-
 MAX_CHAT_BODY_BYTES = 256 * 1024
 logger = logging.getLogger(__name__)
 
@@ -19,10 +18,16 @@ class ChatBodyLimitMiddleware:
             return
 
         trace_id = uuid.uuid4().hex
+
         async def traced_send(event):
             if event["type"] == "http.response.start":
-                event = {**event, "headers": [*event.get("headers", []),
-                         (b"x-trace-id", trace_id.encode())]}
+                event = {
+                    **event,
+                    "headers": [
+                        *event.get("headers", []),
+                        (b"x-trace-id", trace_id.encode()),
+                    ],
+                }
             await send(event)
 
         body = bytearray()
@@ -36,9 +41,16 @@ class ChatBodyLimitMiddleware:
             if len(body) > MAX_CHAT_BODY_BYTES:
                 logger.warning("chat_gateway trace_id=%s status=413", trace_id)
                 payload = json.dumps({"detail": "聊天请求体不能超过 256 KiB"}).encode()
-                await traced_send({"type": "http.response.start", "status": 413,
-                            "headers": [(b"content-type", b"application/json"),
-                                        (b"content-length", str(len(payload)).encode())]})
+                await traced_send(
+                    {
+                        "type": "http.response.start",
+                        "status": 413,
+                        "headers": [
+                            (b"content-type", b"application/json"),
+                            (b"content-length", str(len(payload)).encode()),
+                        ],
+                    }
+                )
                 await traced_send({"type": "http.response.body", "body": payload})
                 return
             if not event.get("more_body", False):
