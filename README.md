@@ -151,6 +151,7 @@ GitHub Actions 会在每次 push 和 pull request 时自动运行以上十组离
 - [学习进度路线](docs/learning_progress_roadmap.md) 与 [Agent 学习路线](docs/agent_learning_roadmap.md)：分阶段学习计划。
 - [网关基建与评测路线](docs/gateway_evaluation_roadmap.md)：API、模型与工具边界，以及运行和质量指标。
 - [反馈回归流程](docs/feedback_regression.md)：用户负反馈的审核、脱敏和版本对比。
+- [统一评测集](docs/unified_evaluation.md)：104 条样本的覆盖矩阵、离线命令、分域报告和复核边界。
 - [文档整理规划](docs/documentation_reorganization_plan.md)：当前文档的合并、拆分、归档及迁移顺序。
 
 主要代码入口为 [API](api/server.py)、[主 Agent 与聊天](src/agent/main.py)、[记忆决策](src/agent/memory/decisions.py)、[记忆存储](src/agent/memory/store.py)、[检索工具](src/agent/web_tools.py) 和 [独立 Graph 示例](examples/agent/graph.py)。旧的 `src.agent.tools` 导入路径仍可使用，它仅转发到新模块。
