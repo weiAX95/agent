@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "rag": {
+    "path": "../rag/dataset.json",
+    "sha256": "d75e5b49793a57289b32a8d24ee0c24afd632ab4d8932c5efad1befa12a2efcf"
+  },
+  "dataset": {
+    "path": "dataset.json",
+    "sha256": "567bc46ef637187c17e540badd50cf80c39e68d5c25f137b460f83a4bf135871"
+  },
+  "fixtures": {
+    "path": "fixtures.json",
+    "sha256": "faae8355221e212ecce2135ec4edaee6e46047bd942adfd3eafe86e5a84f60ea"
+  }
+}
