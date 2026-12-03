@@ -1,8 +1,12 @@
 """Per-user long-term memory operations."""
+
 import json
 import uuid
+
 from langchain_core.tools import tool
+
 from src.agent.memory.client import MEMORY_COLLECTION, client, embed_model
+
 
 def _get_memories_by_keys(
     user_id: str,
