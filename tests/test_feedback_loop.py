@@ -134,6 +134,9 @@ class FeedbackLoopTests(unittest.TestCase):
         output_root.mkdir(exist_ok=True)
 
         class Response:
+            def __init__(self, body):
+                self.body = body
+
             def __enter__(self):
                 return self
 
@@ -141,14 +144,23 @@ class FeedbackLoopTests(unittest.TestCase):
                 return None
 
             def read(self):
-                return b'event: done\ndata: {"answer":"ok"}\n\n'
+                return self.body
 
         with tempfile.TemporaryDirectory(dir=output_root) as private_dir:
             out = Path(private_dir) / "observations.jsonl"
             with patch.dict("os.environ", {"EVAL_ACCESS_TOKEN": "test-only-token"}):
-                with patch("tools.feedback_loop.urllib.request.urlopen", return_value=Response()) as send:
+                with patch("tools.feedback_loop.urllib.request.urlopen", side_effect=[
+                    Response(b'{"data":{"id":"00000000-0000-4000-8000-000000000001"}}'),
+                    Response(b'event: done\ndata: {"answer":"ok"}\n\n'),
+                ]) as send:
                     self.assertEqual(run_dataset(dataset, out, base_url="http://127.0.0.1:8001"), 1)
-            request = send.call_args.args[0]
+            session_request = send.call_args_list[0].args[0]
+            request = send.call_args_list[1].args[0]
+            self.assertEqual(session_request.full_url, "http://127.0.0.1:8001/api/sessions")
+            self.assertEqual(request.full_url, "http://127.0.0.1:8001/api/chat")
+            body = json.loads(request.data)
+            self.assertEqual(body["session_id"], "00000000-0000-4000-8000-000000000001")
+            self.assertIn("request_id", body)
             self.assertEqual(request.get_header("Authorization"), "Bearer test-only-token")
             self.assertEqual(json.loads(out.read_text())["answer"], "ok")
         with self.assertRaisesRegex(ValueError, "HTTPS"):

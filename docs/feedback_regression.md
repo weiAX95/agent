@@ -1,6 +1,6 @@
 # 用户反馈到回归集
 
-这条流程处理已完成回答中的错误反馈。`my-app` 的回答气泡提供“回答有误 / 记忆有误”；`/chat` 的 `done` / `stopped` 事件带 `chat_log_id`，前端以当前 Bearer 身份调用 `POST /api/feedback`。服务端只保存聊天记录 ID、反馈类别和提交用户，先核对该聊天记录归当前用户所有。反馈不是评测真值，仍须人工审核。
+这条流程处理已完成回答中的错误反馈。`my-app` 的回答气泡提供“回答有误 / 记忆有误”；`/api/chat` 的 `done` / `stopped` 事件带 `chat_log_id`，前端以当前 Bearer 身份调用 `POST /api/feedback`。服务端只保存聊天记录 ID、反馈类别和提交用户，先核对该聊天记录归当前用户所有。反馈不是评测真值，仍须人工审核。
 
 ## 审核与脱敏
 
@@ -11,7 +11,7 @@
 
 ## 与基线比较
 
-在隔离的测试环境和专用测试用户中对同一数据集运行当前 Agent。`run` 会给每条样本生成新会话，但长期记忆仍按用户共享；涉及记忆的样本应使用独立用户或在每轮实验前恢复同一数据库快照，避免样本相互污染。令牌通过环境变量传入，绝不放进命令参数或报告：
+在隔离的测试环境和专用测试用户中对同一数据集运行当前 Agent。`run` 先调用 `POST /api/sessions` 创建会话，再使用 UUID `session_id` 和独立 `request_id` 调用 `POST /api/chat`。长期记忆仍按用户共享；涉及记忆的样本应使用独立用户或在每轮实验前恢复同一数据库快照，避免样本相互污染。令牌通过环境变量传入，绝不放进命令参数或报告：
 
 ```bash
 export EVAL_ACCESS_TOKEN='仅供隔离评测用户使用的短期令牌'
@@ -49,4 +49,5 @@ python -m tools.feedback_loop compare --baseline output/baseline.json --current 
 | `api/server.py` | 在聊天日志提交后，将该日志 ID 附加到 `done` / `stopped`；失败时仍发送原有 `error` | `test_checkpoint_flow.py`、`test_stream_recovery.py` |
 | `../../web/my-app/src/lib/api.ts`、`../../web/my-app/src/App.tsx` | 页面只在拿到本轮日志 ID 后展示反馈动作；提交失败可重试 | `npm run build`、`npm run lint` |
 | `tools/feedback_loop.py` | 私有导出 → 人工批准/脱敏 → 回归集 → 隔离 API 运行 → 确定性打分 → 逐例基线对比 | `test_feedback_loop.py`；CLI 在回退时退出码为 1 |
+| `tools/feedback_loop.py` 本轮接口修正 | 按当前 API 先创建会话，再向 `/api/chat` 发送会话和请求 UUID | `test_feedback_loop.py` 验证两次请求顺序与参数 |
 | `docs/TODO.md`、CI | 已有证据的实现标记完成，仍缺真实质量报告的部分保留待办；把新测试纳入离线工作流 | 定向离线测试和文档链接检查 |
