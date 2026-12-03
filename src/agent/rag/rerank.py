@@ -1,7 +1,6 @@
-from functools import lru_cache
+from __future__ import annotations
 
-import torch
-from FlagEmbedding import FlagReranker
+from functools import lru_cache
 
 
 @lru_cache(maxsize=1)
@@ -10,6 +9,9 @@ def get_reranker() -> FlagReranker:
     初始化并缓存重排序模型。
     避免每次请求都重新加载模型。
     """
+    import torch
+    from FlagEmbedding import FlagReranker
+
     device = "mps" if torch.backends.mps.is_available() else "cpu"
 
     return FlagReranker(
