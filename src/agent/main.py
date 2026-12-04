@@ -1,15 +1,8 @@
 """Production chat entrypoints and checkpoint lifecycle."""
-
 import os
-
 from langchain.agents import create_agent
-from langchain.agents.middleware import (
-    ModelRequest,
-    ToolCallLimitMiddleware,
-    dynamic_prompt,
-)
+from langchain.agents.middleware import ModelRequest, ToolCallLimitMiddleware, dynamic_prompt
 from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage
-
 from src.agent.chat_workflow import ChatServices, build_chat_workflow
 from src.agent.checkpoint import make_thread_id
 from src.agent.knowledge_store import ensure_knowledge_collection
@@ -17,12 +10,8 @@ from src.agent.llm import get_llm
 from src.agent.memory.client import close_memory_resources, initialize_memory_resources
 from src.agent.memory.context import _prepare_chat
 from src.agent.memory.decisions import (
-    close_memory_decisions,
-    initialize_memory_decisions,
-    judge_memory,
-    resolve_memories,
-    should_extract_memory,
-    validate_memory_resolutions,
+    close_memory_decisions, initialize_memory_decisions, judge_memory, resolve_memories,
+    should_extract_memory, validate_memory_resolutions,
 )
 from src.agent.memory.store import replace_memory, save_to_memory
 from src.agent.progress_tool import progress_tool
@@ -31,7 +20,6 @@ from src.agent.web_tools import fetch_webpage, search_knowledge_base, search_web
 
 os.environ["LANGSMITH_PROJECT"] = "agent-with-memory"
 tools = [search_web, fetch_webpage, search_knowledge_base]
-
 
 @dynamic_prompt
 def conversation_prompt(request: ModelRequest) -> str:
@@ -70,7 +58,6 @@ def build_agent(checkpointer, profile: str | None = None, initialize: bool = Tru
 def close_agent_resources():
     from api.usage_attempt_sink import close_usage_sync_engine
     from src.agent.knowledge_database import close_knowledge_database
-
     close_knowledge_database()
     close_memory_decisions()
     close_memory_resources()
@@ -98,6 +85,7 @@ def debug_memory(session_id: str, user_id: str, agent):
         if hasattr(message, "tool_calls"):
             print("tool_calls:")
             print(message.tool_calls)
+
 
 
 def chat(message: str, session_id: str, user_id: str, agent) -> str:

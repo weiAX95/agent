@@ -1,5 +1,4 @@
 """External research tools used by the research subagent."""
-
 import ipaddress
 import json
 import logging
@@ -9,11 +8,9 @@ from urllib.parse import urlsplit
 import requests
 from bs4 import BeautifulSoup
 from langchain_core.tools import tool
-
 from src.agent.knowledge_store import search_knowledge_chunks
 
 logger = logging.getLogger(__name__)
-
 
 @tool
 def calculator(a: int, b: int) -> int:
@@ -83,20 +80,11 @@ def fetch_webpage(url: str) -> str:
     """读取公开网页的有限正文，不访问本机和内网地址。"""
     try:
         parsed = urlsplit(url)
-        if (
-            parsed.scheme not in {"http", "https"}
-            or not parsed.hostname
-            or parsed.username
-            or parsed.password
-            or parsed.port not in {None, 80, 443}
-        ):
+        if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+                or parsed.username or parsed.password or parsed.port not in {None, 80, 443}):
             return "网页访问失败：只允许公开的 HTTP/HTTPS 网页。"
-        addresses = socket.getaddrinfo(
-            parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80)
-        )
-        if not addresses or any(
-            not ipaddress.ip_address(item[4][0]).is_global for item in addresses
-        ):
+        addresses = socket.getaddrinfo(parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80))
+        if not addresses or any(not ipaddress.ip_address(item[4][0]).is_global for item in addresses):
             return "网页访问失败：不允许访问本机或内网地址。"
     except (OSError, ValueError):
         return "网页访问失败：网址无效或无法解析。"
@@ -115,23 +103,14 @@ def fetch_webpage(url: str) -> str:
         with requests.Session() as session:
             session.trust_env = False
             with session.get(
-                url,
-                headers=headers,
-                timeout=(3, 10),
-                stream=True,
+                url, headers=headers, timeout=(3, 10), stream=True,
                 allow_redirects=False,
             ) as response:
                 if 300 <= response.status_code < 400:
                     return "网页访问失败：目标网页发生跳转。"
                 response.raise_for_status()
-                media_type = (
-                    response.headers.get("Content-Type", "").split(";", 1)[0].lower()
-                )
-                if media_type not in {
-                    "text/html",
-                    "text/plain",
-                    "application/xhtml+xml",
-                }:
+                media_type = response.headers.get("Content-Type", "").split(";", 1)[0].lower()
+                if media_type not in {"text/html", "text/plain", "application/xhtml+xml"}:
                     return "网页访问失败：只支持网页或纯文本内容。"
                 raw = bytearray()
                 for chunk in response.iter_content(chunk_size=8192):
