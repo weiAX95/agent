@@ -450,6 +450,9 @@ class Task(Base):
     )
     title: Mapped[str] = mapped_column(String, nullable=False)
     description: Mapped[str | None] = mapped_column(Text)
+    deliverable: Mapped[str | None] = mapped_column(String(300))
+    done_criteria: Mapped[str | None] = mapped_column(String(300))
+    order_index: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
     status: Mapped[str] = mapped_column(
         String, default="todo"
     )  # todo | in_progress | done
@@ -470,6 +473,23 @@ class Task(Base):
         "in_progress": {"done", "todo"},
         "done": {"in_progress"},
     }
+
+
+class PlanDraftConfirmation(Base):
+    """确认请求的持久凭据；同一用户和确认 ID 永远只对应一条路径。"""
+
+    __tablename__ = "plan_draft_confirmations"
+    __table_args__ = (
+        UniqueConstraint("owner_id", "confirmation_id", name="uq_plan_draft_confirmations_owner_request"),
+        UniqueConstraint("path_id", name="uq_plan_draft_confirmations_path"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=gen_uuid)
+    owner_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
+    confirmation_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    draft_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    path_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("learning_paths.id", ondelete="RESTRICT"), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
 # Register additive knowledge tables with the application's shared metadata.
 from api.knowledge_models import KnowledgeAuditEvent, KnowledgeChunkRecord, KnowledgeIndexJob

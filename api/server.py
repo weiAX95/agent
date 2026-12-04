@@ -34,7 +34,7 @@ from api.config import settings
 from api.gateway import ChatBodyLimitMiddleware
 from api.base import Base
 from api.db import check_db_connection, engine, get_db
-from api.routers import auth, feedback, knowledge, paths, plan_drafts, run_diagnostics, sessions, tasks, topics
+from api.routers import auth, feedback, knowledge, paths, plan_confirmations, plan_drafts, run_diagnostics, sessions, tasks, topics
 from api.run_admission import GatewayAdmissionPolicy, RunAdmission
 
 logger = logging.getLogger(__name__)
@@ -82,6 +82,7 @@ async def lifespan(app: FastAPI):
                             "gateway_call_reconciliations",
                             "gateway_budget_accounts", "gateway_budget_reservations",
                             "gateway_budget_adjustments",
+                            "plan_draft_confirmations",
                         }],
             )
             if (await conn.scalar(text("SELECT to_regclass('public.agent_runs')")) is None
@@ -120,6 +121,25 @@ async def lifespan(app: FastAPI):
                 "AND to_regclass('public.gateway_budget_adjustments') IS NOT NULL"
             )):
                 raise RuntimeError("请先执行 migrations/20261124_gateway_budget_reservations.sql")
+            if not await conn.scalar(text(
+                "SELECT to_regclass('public.plan_draft_confirmations') IS NOT NULL "
+                "AND EXISTS (SELECT 1 FROM pg_constraint WHERE "
+                "conrelid = to_regclass('public.plan_draft_confirmations') "
+                "AND conname = 'uq_plan_draft_confirmations_owner_request') "
+                "AND EXISTS (SELECT 1 FROM pg_constraint WHERE "
+                "conrelid = to_regclass('public.plan_draft_confirmations') "
+                "AND conname = 'uq_plan_draft_confirmations_path') "
+                "AND EXISTS (SELECT 1 FROM information_schema.columns WHERE "
+                "table_schema = 'public' AND table_name = 'tasks' "
+                "AND column_name = 'deliverable') "
+                "AND EXISTS (SELECT 1 FROM information_schema.columns WHERE "
+                "table_schema = 'public' AND table_name = 'tasks' "
+                "AND column_name = 'done_criteria') "
+                "AND EXISTS (SELECT 1 FROM information_schema.columns WHERE "
+                "table_schema = 'public' AND table_name = 'tasks' "
+                "AND column_name = 'order_index')"
+            )):
+                raise RuntimeError("请先执行 migrations/20261204_plan_draft_confirmations.sql")
             await conn.execute(text(
                 "ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS "
                 "model_profile VARCHAR(32) NOT NULL DEFAULT 'default'"
@@ -198,6 +218,7 @@ app.include_router(auth.router)
 app.include_router(feedback.router)
 app.include_router(knowledge.router)
 app.include_router(plan_drafts.router)
+app.include_router(plan_confirmations.router)
 app.include_router(sessions.router)
 app.include_router(run_diagnostics.router)
 app.include_router(run_diagnostics.recent_router)

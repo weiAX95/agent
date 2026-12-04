@@ -1,7 +1,7 @@
 """T3 contract: a validated, unsaved learning plan draft."""
 
 from typing import Literal
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class PlanDraftRequest(BaseModel):
@@ -12,17 +12,20 @@ class PlanDraftRequest(BaseModel):
 
 
 class PlanTask(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     title: str = Field(min_length=2, max_length=120)
     deliverable: str = Field(min_length=2, max_length=300)
     done_criteria: str = Field(min_length=2, max_length=300)
 
 
 class PlanTopic(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     title: str = Field(min_length=2, max_length=120)
     tasks: list[PlanTask] = Field(min_length=1, max_length=8)
 
 
 class PlanDraft(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     title: str = Field(min_length=2, max_length=120)
     summary: str = Field(min_length=10, max_length=600)
     topics: list[PlanTopic] = Field(min_length=1, max_length=8)
