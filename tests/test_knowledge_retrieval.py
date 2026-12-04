@@ -20,6 +20,28 @@ class RetrievalBoundsTests(unittest.TestCase):
         self.assertEqual(result[0]['rerank_score'], 0.9)
         self.assertEqual(result[0]['text'], 'second')
 
+    def test_rerank_accepts_scalar_or_singleton_sequence_score(self):
+        from src.agent.rag import rerank as rerank_module
+
+        candidate = {'chunk_id': 'one', 'text': 'evidence'}
+        for score in (0.75, [0.75]):
+            with self.subTest(score=score), patch.object(
+                rerank_module, 'get_reranker',
+                return_value=SimpleNamespace(compute_score=lambda _pairs: score),
+            ):
+                result = rerank_module.rerank('query', [candidate], top_n=1)
+            self.assertEqual(result[0]['rerank_score'], 0.75)
+
+    def test_rerank_rejects_score_count_mismatch(self):
+        from src.agent.rag import rerank as rerank_module
+
+        candidates = [{'text': 'first'}, {'text': 'second'}]
+        with patch.object(
+            rerank_module, 'get_reranker',
+            return_value=SimpleNamespace(compute_score=lambda _pairs: [0.5]),
+        ), self.assertRaisesRegex(ValueError, '评分数量'):
+            rerank_module.rerank('query', candidates, top_n=2)
+
     def test_enabled_rerank_uses_expanded_candidates_and_keeps_output_limit(self):
         candidate = {'document_id': 'live', 'revision': 'new', 'chunk_id': 'one',
                      'page': 1, 'text': '有效事实', 'title': 'doc', 'score': .8}

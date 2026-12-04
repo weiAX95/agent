@@ -47,10 +47,13 @@ def rerank(
     pairs = [[query, item["text"]] for item in candidates]
 
     # 一次批量计算相关性分数
-    scores = model.compute_score(pairs)
-
-    if len(candidates) == 1:
-        scores = [scores]
+    raw_scores = model.compute_score(pairs)
+    try:
+        scores = list(raw_scores)
+    except TypeError:
+        scores = [raw_scores]
+    if len(scores) != len(candidates):
+        raise ValueError("重排序评分数量与候选数量不一致")
 
     # 结合原始文档信息，保留来源和 ID
     results = [
