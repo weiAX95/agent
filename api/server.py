@@ -34,7 +34,7 @@ from api.config import settings
 from api.gateway import ChatBodyLimitMiddleware
 from api.base import Base
 from api.db import check_db_connection, engine, get_db
-from api.routers import auth, feedback, knowledge, paths, run_diagnostics, sessions, tasks, topics
+from api.routers import auth, feedback, knowledge, paths, plan_drafts, run_diagnostics, sessions, tasks, topics
 from api.run_admission import GatewayAdmissionPolicy, RunAdmission
 
 logger = logging.getLogger(__name__)
@@ -87,6 +87,19 @@ async def lifespan(app: FastAPI):
             if (await conn.scalar(text("SELECT to_regclass('public.agent_runs')")) is None
                     or await conn.scalar(text("SELECT to_regclass('public.agent_run_reconciliations')")) is None):
                 raise RuntimeError("请先执行 migrations/20261117_agent_runs.sql")
+            if not await conn.scalar(text(
+                "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE "
+                "table_schema = 'public' AND table_name = 'agent_runs' "
+                "AND column_name = 'run_kind') "
+                "AND EXISTS (SELECT 1 FROM information_schema.columns WHERE "
+                "table_schema = 'public' AND table_name = 'agent_runs' "
+                "AND column_name = 'session_id' AND is_nullable = 'YES') "
+                "AND EXISTS (SELECT 1 FROM information_schema.columns WHERE "
+                "table_schema = 'public' AND table_name = 'agent_runs' "
+                "AND column_name = 'assistant_message_id' AND is_nullable = 'YES') "
+                "AND EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'ck_agent_runs_kind_refs')"
+            )):
+                raise RuntimeError("请先执行 migrations/20261204_gateway_nonchat_runs.sql")
             # 计量启用后，缺少账本或增量迁移时拒绝启动，避免实际调用绕过持久记录。
             if not await conn.scalar(text(
                 "SELECT to_regclass('public.gateway_price_versions') IS NOT NULL "
@@ -184,6 +197,7 @@ app.include_router(tasks.router)
 app.include_router(auth.router)
 app.include_router(feedback.router)
 app.include_router(knowledge.router)
+app.include_router(plan_drafts.router)
 app.include_router(sessions.router)
 app.include_router(run_diagnostics.router)
 app.include_router(run_diagnostics.recent_router)
