@@ -116,21 +116,28 @@ class ChatRunEvent(Base):
 
 
 class AgentRun(Base):
-    """持久化执行事实；消息表继续负责界面展示与原有 SSE 协议。"""
+    """持久化执行事实；聊天 Run 关联消息，草稿 Run 只记录运行与费用。"""
 
     __tablename__ = "agent_runs"
     __table_args__ = (
         UniqueConstraint("session_id", "request_id", name="uq_agent_runs_request"),
         UniqueConstraint("assistant_message_id", name="uq_agent_runs_assistant"),
+        CheckConstraint("run_kind IN ('chat','plan_draft')", name="ck_agent_runs_kind"),
+        CheckConstraint(
+            "(run_kind = 'chat' AND session_id IS NOT NULL AND assistant_message_id IS NOT NULL) "
+            "OR (run_kind = 'plan_draft' AND session_id IS NULL AND assistant_message_id IS NULL)",
+            name="ck_agent_runs_kind_refs",
+        ),
         CheckConstraint("status IN ('created','running','succeeded','failed','cancelled','timed_out')", name="ck_agent_runs_status"),
         CheckConstraint("max_steps > 0 AND steps >= 0 AND steps <= max_steps", name="ck_agent_runs_steps"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=gen_uuid)
     owner_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
-    session_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("chat_sessions.id", ondelete="RESTRICT"), nullable=False)
+    session_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("chat_sessions.id", ondelete="RESTRICT"))
     request_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
-    assistant_message_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("chat_messages.id", ondelete="RESTRICT"), nullable=False)
+    assistant_message_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("chat_messages.id", ondelete="RESTRICT"))
+    run_kind: Mapped[str] = mapped_column(String(24), nullable=False, server_default="chat")
     status: Mapped[str] = mapped_column(String(16), nullable=False, server_default="created")
     max_steps: Mapped[int] = mapped_column(Integer, nullable=False)
     steps: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
