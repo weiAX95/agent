@@ -9,12 +9,17 @@ from urllib.parse import urlsplit
 import openai
 from langchain.chat_models import init_chat_model
 
+from src.agent.physical_transport import AsyncMeteredClient, MeteredClient
+
 
 MODEL_ERROR_MESSAGES = {
     "MODEL_TIMEOUT": "模型响应超时，请使用新的 request_id 重试。",
     "MODEL_RATE_LIMITED": "模型服务繁忙，请稍后使用新的 request_id 重试。",
     "MODEL_UNAVAILABLE": "模型服务暂不可用，请稍后使用新的 request_id 重试。",
     "MODEL_AUTH_FAILED": "模型服务配置不可用，请联系管理员。",
+    # Run 失败重放需与首次 SSE 使用相同的安全提示。
+    "RUN_STEP_LIMIT_EXCEEDED": "执行步数已达上限",
+    "RUN_DEADLINE_EXCEEDED": "本轮执行已超时",
 }
 
 
@@ -96,6 +101,12 @@ def default_profile_name(profiles: dict | None = None) -> str:
 
 def build_model(config: ModelGatewayConfig):
     """Retry only an individual upstream model call, never an entire agent run."""
+    from api.usage_attempt_sink import DatabaseAttemptSink
+
+    sink = DatabaseAttemptSink()
+    # HTTP 传输每发送一次都会触发登记；SDK 内部重试也会得到新的 call_id。
+    sync_client = MeteredClient(sink, "openai", config.model)
+    async_client = AsyncMeteredClient(sink, "openai", config.model)
     return init_chat_model(
         model=config.model,
         model_provider="openai",
@@ -103,6 +114,8 @@ def build_model(config: ModelGatewayConfig):
         api_key=config.api_key,
         timeout=config.timeout_seconds,
         max_retries=config.max_retries,
+        http_client=sync_client,
+        http_async_client=async_client,
     )
 
 

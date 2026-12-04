@@ -17,6 +17,7 @@ from langchain_core.callbacks import UsageMetadataCallbackHandler
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
+from redis.asyncio import Redis
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 from src.agent.checkpoint import (
@@ -27,22 +28,14 @@ from src.agent.main import build_agent, chat_stream, close_agent_resources
 from src.agent.model_gateway import available_profiles, default_profile_name
 
 from api.auth import get_current_user
-from api.base import Base
 from api.chat_storage import begin_turn, owned_session, session_execution_lock
 from api.chat_stream import ChatRequest, persisted_chat_response
 from api.config import settings
-from api.db import check_db_connection, engine, get_db
 from api.gateway import ChatBodyLimitMiddleware
-from api.routers import (
-    auth,
-    feedback,
-    knowledge,
-    paths,
-    plan_drafts,
-    sessions,
-    tasks,
-    topics,
-)
+from api.base import Base
+from api.db import check_db_connection, engine, get_db
+from api.routers import auth, feedback, knowledge, paths, plan_drafts, run_diagnostics, sessions, tasks, topics
+from api.run_admission import GatewayAdmissionPolicy, RunAdmission
 
 logger = logging.getLogger(__name__)
 
@@ -63,26 +56,65 @@ async def lifespan(app: FastAPI):
 
     pool = None
     lock_pool = None
+    gateway_redis = None
+    gateway_policy = None
     try:
+        if settings.gateway_admission_enabled:
+            gateway_policy = GatewayAdmissionPolicy(
+                settings.gateway_rpm_limit, settings.gateway_concurrent_limit,
+                settings.gateway_budget_currency, settings.gateway_reservation_amount,
+            )
+            if not settings.gateway_redis_url:
+                raise RuntimeError("M4 已启用但 GATEWAY_REDIS_URL 未配置")
         async with engine.begin() as conn:
             # Coordinate first-time schema migration across API workers.
             await conn.execute(
                 text("SELECT pg_advisory_xact_lock(CAST(:lock_id AS BIGINT))"),
                 {"lock_id": CHECKPOINT_SETUP_LOCK_ID},
             )
-            await conn.run_sync(Base.metadata.create_all)
-            await conn.execute(
-                text(
-                    "ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS "
-                    "model_profile VARCHAR(32) NOT NULL DEFAULT 'default'"
-                )
+            # Run 及人工裁决表必须先执行版本化 SQL 迁移；create_all 不能替代正式迁移。
+            await conn.run_sync(
+                Base.metadata.create_all,
+                tables=[table for table in Base.metadata.sorted_tables
+                        if table.name not in {
+                            "agent_runs", "agent_run_reconciliations",
+                            "gateway_price_versions", "gateway_model_calls", "gateway_usage_events",
+                            "gateway_call_reconciliations",
+                            "gateway_budget_accounts", "gateway_budget_reservations",
+                            "gateway_budget_adjustments",
+                        }],
             )
+            if (await conn.scalar(text("SELECT to_regclass('public.agent_runs')")) is None
+                    or await conn.scalar(text("SELECT to_regclass('public.agent_run_reconciliations')")) is None):
+                raise RuntimeError("请先执行 migrations/20261117_agent_runs.sql")
+            # 计量启用后，缺少账本或增量迁移时拒绝启动，避免实际调用绕过持久记录。
+            if not await conn.scalar(text(
+                "SELECT to_regclass('public.gateway_price_versions') IS NOT NULL "
+                "AND to_regclass('public.gateway_model_calls') IS NOT NULL "
+                "AND to_regclass('public.gateway_usage_events') IS NOT NULL "
+                "AND to_regclass('public.gateway_call_reconciliations') IS NOT NULL "
+                "AND EXISTS (SELECT 1 FROM information_schema.columns WHERE "
+                "table_schema = 'public' AND table_name = 'gateway_model_calls' "
+                "AND column_name = 'price_version_id') "
+                "AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'gateway_price_append_only') "
+                "AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'gateway_usage_append_only')"
+                "AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'gateway_call_reconciliation_append_only')"
+            )):
+                raise RuntimeError("请先执行全部 M3 gateway_usage、call_price_snapshot、ledger_append_only 和 call_reconciliations 迁移")
+            if gateway_policy and not await conn.scalar(text(
+                "SELECT to_regclass('public.gateway_budget_accounts') IS NOT NULL "
+                "AND to_regclass('public.gateway_budget_reservations') IS NOT NULL "
+                "AND to_regclass('public.gateway_budget_adjustments') IS NOT NULL"
+            )):
+                raise RuntimeError("请先执行 migrations/20261124_gateway_budget_reservations.sql")
+            await conn.execute(text(
+                "ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS "
+                "model_profile VARCHAR(32) NOT NULL DEFAULT 'default'"
+            ))
             if "default" not in {item["id"] for item in profiles}:
                 await conn.execute(
-                    text(
-                        "UPDATE chat_messages SET model_profile = :profile "
-                        "WHERE model_profile = 'default'"
-                    ),
+                    text("UPDATE chat_messages SET model_profile = :profile "
+                         "WHERE model_profile = 'default'"),
                     {"profile": default_profile},
                 )
             pool = AsyncConnectionPool(
@@ -114,6 +146,12 @@ async def lifespan(app: FastAPI):
             open=False,
         )
         await lock_pool.open(wait=True)
+        if gateway_policy:
+            gateway_redis = Redis.from_url(settings.gateway_redis_url, decode_responses=True)
+            await gateway_redis.ping()
+        app.state.gateway_admission = (
+            RunAdmission(gateway_redis, gateway_policy) if gateway_policy else None
+        )
         app.state.chat_lock_pool = lock_pool
         app.state.model_profiles = profiles
         app.state.default_model_profile = default_profile
@@ -122,11 +160,11 @@ async def lifespan(app: FastAPI):
         for profile in profiles:
             name = profile["id"]
             if name != default_profile:
-                app.state.agents[name] = build_agent(
-                    checkpointer, name, initialize=False
-                )
+                app.state.agents[name] = build_agent(checkpointer, name, initialize=False)
         yield
     finally:
+        if gateway_redis is not None:
+            await gateway_redis.aclose()
         if lock_pool is not None:
             await lock_pool.close()
         if pool is not None:
@@ -148,21 +186,18 @@ app.include_router(feedback.router)
 app.include_router(knowledge.router)
 app.include_router(plan_drafts.router)
 app.include_router(sessions.router)
+app.include_router(run_diagnostics.router)
+app.include_router(run_diagnostics.recent_router)
 
 
 @app.get("/api/models")
 async def list_model_profiles(
-    request: Request,
-    current_user: dict = Depends(get_current_user),
+    request: Request, current_user: dict = Depends(get_current_user),
 ):
-    return {
-        "code": 0,
-        "data": {
-            "items": request.app.state.model_profiles,
-            "default": request.app.state.default_model_profile,
-        },
-        "message": "ok",
-    }
+    return {"code": 0, "data": {
+        "items": request.app.state.model_profiles,
+        "default": request.app.state.default_model_profile,
+    }, "message": "ok"}
 
 
 bearer = HTTPBearer(auto_error=False)
@@ -180,9 +215,7 @@ async def get_chat_turn(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    profile = request.model_profile or getattr(
-        http_request.app.state, "default_model_profile", "default"
-    )
+    profile = request.model_profile or getattr(http_request.app.state, "default_model_profile", "default")
     agents = getattr(http_request.app.state, "agents", None)
     if agents is not None and profile not in agents:
         raise HTTPException(422, "模型档位不存在")
@@ -223,13 +256,11 @@ async def chat_api(
 ):
     # Request-scoped dependency retains the execution lock until SSE closes.
     return persisted_chat_response(
-        turn,
-        getattr(http_request.app.state, "agents", {}).get(
+        turn, getattr(http_request.app.state, "agents", {}).get(
             turn.model_profile, http_request.app.state.agent
-        ),
-        chat_stream,
-        _usage_payload,
-        turn.model_profile,
+        ), chat_stream, _usage_payload, turn.model_profile,
+        getattr(http_request, "scope", {}).get("gateway_trace_id"),
+        getattr(http_request.app.state, "gateway_admission", None),
     )
 
 

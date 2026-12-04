@@ -68,12 +68,14 @@ def build_agent(checkpointer, profile: str | None = None, initialize: bool = Tru
 
 
 def close_agent_resources():
+    from api.usage_attempt_sink import close_usage_sync_engine
     from src.agent.knowledge_database import close_knowledge_database
 
     close_knowledge_database()
     close_memory_decisions()
     close_memory_resources()
     get_llm.cache_clear()
+    close_usage_sync_engine()
 
 
 # 记忆debugger
@@ -162,6 +164,8 @@ async def chat_stream(
     on_token,
     callbacks=None,
     on_activity=None,
+    run_controller=None,
+    on_step=None,
 ) -> tuple[str, str, str]:
     result = await chat_workflow.ainvoke(
         {
@@ -172,6 +176,8 @@ async def chat_stream(
             "on_token": on_token,
             "on_activity": on_activity,
             "callbacks": callbacks,
+            "run_controller": run_controller,
+            "on_step": on_step,
         }
     )
     memory_status = (

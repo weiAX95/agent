@@ -8,14 +8,26 @@ import uuid
 
 import anyio
 from langchain_core.callbacks import UsageMetadataCallbackHandler
+from langgraph.errors import GraphRecursionError
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.responses import StreamingResponse
 
 from api.chat_storage import ChatTurn
 from src.agent.model_gateway import MODEL_ERROR_MESSAGES, classify_model_error
 from src.agent.llm import active_model_profile
+from src.agent.physical_transport import MeteredRun, active_metered_run
+from src.agent.run_policy import RunLimitError
 
 logger = logging.getLogger(__name__)
+
+GATEWAY_ERROR_MESSAGES = {
+    "GATEWAY_RPM_EXCEEDED": "请求过于频繁，请稍后重试。",
+    "GATEWAY_CONCURRENCY_EXCEEDED": "当前并发请求已满，请稍后重试。",
+    "GATEWAY_RUN_ALREADY_ADMITTED": "本次执行已申请过准入，请勿重复发起。",
+    "GATEWAY_ADMISSION_UNAVAILABLE": "网关准入暂不可用，请稍后重试。",
+    "GATEWAY_BUDGET_NOT_CONFIGURED": "当前账户尚未配置模型预算。",
+    "GATEWAY_BUDGET_EXCEEDED": "当前预算额度不足。",
+}
 
 
 class ChatRequest(BaseModel):
@@ -47,13 +59,16 @@ def terminal_event(turn: ChatTurn):
         return name, {**ids, "answer": answer, "chat_log_id": str(turn.log_id),
                       "memory_status": message.memory_status or "unknown"}
     return "error", {**ids, "code": message.error_code,
-                     "message": MODEL_ERROR_MESSAGES.get(
-                         message.error_code,
-                         "上次请求未完成，请使用新请求重试；异常中断的会话需要先核对上下文",
+                     "message": GATEWAY_ERROR_MESSAGES.get(
+                         message.error_code, MODEL_ERROR_MESSAGES.get(
+                             message.error_code,
+                             "上次请求未完成，请使用新请求重试；异常中断的会话需要先核对上下文",
+                         ),
                      )}
 
 
-def persisted_chat_response(turn, agent, chat_stream, usage_payload, model_profile=None):
+def persisted_chat_response(turn, agent, chat_stream, usage_payload,
+                            model_profile=None, trace_id=None, run_admission=None):
     async def replay():
         name, payload = terminal_event(turn)
         yield encode_event(name, payload)
@@ -65,9 +80,12 @@ def persisted_chat_response(turn, agent, chat_stream, usage_payload, model_profi
         last_saved = time.monotonic()
         started_at = last_saved
         first_token_at = None
+        controller = None
 
         async def on_token(token):
             nonlocal partial, last_saved, first_token_at
+            if controller is not None:
+                controller.check_active()
             if first_token_at is None:
                 first_token_at = time.monotonic()
             partial += token
@@ -78,6 +96,8 @@ def persisted_chat_response(turn, agent, chat_stream, usage_payload, model_profi
                 last_saved = time.monotonic()
 
         async def on_activity(agent_name, status, details=None):
+            if controller is not None:
+                controller.check_active()
             if agent_name == "progress" and status == "started" and isinstance(details, dict):
                 summary = details.get("summary")
                 if isinstance(summary, str) and summary.strip():
@@ -108,32 +128,88 @@ def persisted_chat_response(turn, agent, chat_stream, usage_payload, model_profi
             )
 
         async def produce():
+            nonlocal controller
             profile_token = active_model_profile.set(model_profile)
+            metering_token = None
+            deadline_scope = None
+            admitted = False
+
+            async def finalize_admission():
+                nonlocal admitted
+                if not admitted:
+                    return
+                with anyio.CancelScope(shield=True):
+                    try:
+                        await run_admission.after_execution(
+                            turn.db, turn.run_id, turn.owner_id,
+                        )
+                    except Exception:
+                        logger.exception("Gateway finalization failed; run_id=%s", turn.run_id)
+                admitted = False
+
             try:
                 try:
-                    result = await chat_stream(
-                        message=turn.user_content, user_id=str(turn.owner_id),
-                        session_id=str(turn.session_id), agent=agent,
-                        on_token=on_token, callbacks=[usage], on_activity=on_activity,
-                    )
+                    controller = await turn.start_run()
+                    if run_admission is not None:
+                        # Run 已提交、模型尚未发送；Redis 准入和预算预留先在此完成。
+                        await run_admission.admit(
+                            turn.db, turn.run_id, turn.owner_id,
+                            controller.limits.timeout_seconds,
+                        )
+                        admitted = True
+                    # 所有同步 Memory 与异步 Agent 请求继承同一 Run 身份。
+                    metering_token = active_metered_run.set(MeteredRun(
+                        turn.run_id, turn.owner_id, trace_id,
+                    ))
+
+                    async def on_step():
+                        # 主图和研究子图共用步数；数据库 CAS 保存每次已完成的调度。
+                        step = controller.record_step()
+                        await turn.record_step(step)
+
+                    deadline_scope = asyncio.timeout(controller.limits.timeout_seconds)
+                    async with deadline_scope:
+                        result = await chat_stream(
+                            message=turn.user_content, user_id=str(turn.owner_id),
+                            session_id=str(turn.session_id), agent=agent,
+                            on_token=on_token, callbacks=[usage], on_activity=on_activity,
+                            run_controller=controller, on_step=on_step,
+                        )
+                    controller.check_active()
                     status, answer = result[:2]
                     memory_status = result[2] if len(result) > 2 else "unknown"
                 except asyncio.CancelledError:
                     # A model that propagates cancellation has not confirmed checkpoint cleanup.
                     with anyio.CancelScope(shield=True):
                         await record_failure("CHECKPOINT_RECOVERY_REQUIRED", partial, True)
+                        await finalize_admission()
                     await queue.put(("error", {
                         "code": "CHECKPOINT_RECOVERY_REQUIRED",
                         "message": "生成异常中断，请使用新会话或先核对上下文。",
                     }))
                     return
                 except Exception as exc:
-                    failure = classify_model_error(exc)
-                    code, message = failure or (
-                        "GENERATION_FAILED", "生成回复失败，请使用新的 request_id 重试。"
-                    )
+                    if isinstance(exc, RunLimitError):
+                        code = exc.code
+                    elif isinstance(exc, GraphRecursionError):
+                        code = "RUN_STEP_LIMIT_EXCEEDED"
+                    elif isinstance(exc, TimeoutError) and deadline_scope and deadline_scope.expired():
+                        code = "RUN_DEADLINE_EXCEEDED"
+                    else:
+                        code = None
+                    if code is not None:
+                        message = MODEL_ERROR_MESSAGES[code]
+                    elif getattr(exc, "code", None) in GATEWAY_ERROR_MESSAGES:
+                        code = exc.code
+                        message = GATEWAY_ERROR_MESSAGES[code]
+                    else:
+                        failure = classify_model_error(exc)
+                        code, message = failure or (
+                            "GENERATION_FAILED", "生成回复失败，请使用新的 request_id 重试。"
+                        )
                     logger.exception("Chat generation failed; request_id=%s code=%s", turn.request_id, code)
                     await record_failure(code, partial)
+                    await finalize_admission()
                     await queue.put(("usage", usage_payload(usage)))
                     await queue.put(("error", {"code": code, "message": message}))
                     return
@@ -156,6 +232,8 @@ def persisted_chat_response(turn, agent, chat_stream, usage_payload, model_profi
                     await queue.put(("agent_step", memory_event))
                     await turn.finish("completed" if status == "done" else "stopped", answer or "",
                                       memory_status=memory_status)
+                    # 先结算和清理，再发 SSE 终止事件；断线不能打断已确认终态的清理。
+                    await finalize_admission()
                 await queue.put(("usage", usage_payload(usage)))
                 await queue.put(terminal_event(turn))
                 logger.info(
@@ -169,10 +247,15 @@ def persisted_chat_response(turn, agent, chat_stream, usage_payload, model_profi
                     try:
                         await turn.db.rollback()
                         await record_failure("CHECKPOINT_RECOVERY_REQUIRED", partial, True)
+                        await finalize_admission()
                     except Exception:
                         logger.exception("Could not mark interrupted request_id=%s", turn.request_id)
                 await queue.put(("error", {"code": "SAVE_FAILED", "message": "保存对话失败，执行结果待核对；请勿直接重复生成。"}))
             finally:
+                if admitted:
+                    await finalize_admission()
+                if metering_token is not None:
+                    active_metered_run.reset(metering_token)
                 active_model_profile.reset(profile_token)
 
         producer = asyncio.create_task(produce())

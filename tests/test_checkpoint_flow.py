@@ -12,6 +12,7 @@ import datetime
 import io
 import json
 import unittest
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -244,6 +245,7 @@ class ApiThreadpoolTests(unittest.IsolatedAsyncioTestCase):
         from api.chat_storage import begin_turn
         from api.chat_stream import persisted_chat_response
         from api.models import ChatLog, ChatMessage
+        from src.agent.physical_transport import active_metered_run
         from test_chat_storage import ChatStorageTests
 
         await ChatStorageTests.asyncSetUp(self)
@@ -255,6 +257,8 @@ class ApiThreadpoolTests(unittest.IsolatedAsyncioTestCase):
             agent = object()
 
             async def model(**kwargs):
+                self.assertEqual(active_metered_run.get().run_id, turn.run_id)
+                self.assertEqual(active_metered_run.get().owner_id, self.owner)
                 calls.append(kwargs)
                 await kwargs["on_token"]("一段")
                 return "done", "完整回答"
@@ -288,6 +292,7 @@ class ApiThreadpoolTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(calls[0]["user_id"], str(self.owner))
             self.assertEqual(calls[0]["session_id"], str(self.session.id))
             self.assertIs(calls[0]["agent"], agent)
+            self.assertIsNone(active_metered_run.get())
         finally:
             await ChatStorageTests.asyncTearDown(self)
 
@@ -339,7 +344,9 @@ class TokenUsagePayloadTests(unittest.TestCase):
 
 
 class LifespanTests(unittest.IsolatedAsyncioTestCase):
-    def build_fixture(self, *, setup_fails=False, lock_pool_open_fails=False):
+    def build_fixture(self, *, setup_fails=False, lock_pool_open_fails=False,
+                      missing_run_schema=False, missing_usage_schema=False,
+                      missing_budget_schema=False, gateway_enabled=False):
         from src.agent.checkpoint import CHECKPOINT_SETUP_LOCK_ID
 
         events = []
@@ -351,8 +358,16 @@ class LifespanTests(unittest.IsolatedAsyncioTestCase):
             async def execute(self, statement, params=None):
                 events.append(("setup_lock", statement, params))
 
-            async def run_sync(self, callback):
-                events.append(("create_tables", callback))
+            async def run_sync(self, callback, **kwargs):
+                events.append(("create_tables", callback, kwargs))
+
+            async def scalar(self, statement):
+                events.append(("check_run_schema", statement))
+                if missing_usage_schema and "gateway_model_calls" in statement:
+                    return False
+                if missing_budget_schema and "gateway_budget_accounts" in statement:
+                    return False
+                return None if missing_run_schema else "agent_runs"
 
         class FakeEngine:
             def begin(self):
@@ -402,7 +417,11 @@ class LifespanTests(unittest.IsolatedAsyncioTestCase):
 
         namespace = {
             "engine": FakeEngine(),
-            "Base": SimpleNamespace(metadata=SimpleNamespace(create_all=object())),
+            "Base": SimpleNamespace(metadata=SimpleNamespace(
+                create_all=object(),
+                sorted_tables=[SimpleNamespace(name="chat_messages"),
+                               SimpleNamespace(name="agent_runs")],
+            )),
             "AsyncConnectionPool": FakePool,
             "AsyncPostgresSaver": FakeSaver,
             "build_agent": fake_build_agent,
@@ -414,7 +433,14 @@ class LifespanTests(unittest.IsolatedAsyncioTestCase):
                 jwt_verifying_key="test-verifying-key",
                 jwt_issuer="test-issuer",
                 jwt_audience="test-audience",
+                gateway_admission_enabled=gateway_enabled,
+                gateway_rpm_limit=5,
+                gateway_concurrent_limit=2,
+                gateway_budget_currency="USD",
+                gateway_reservation_amount=Decimal("3"),
+                gateway_redis_url="redis://local-test",
             ),
+            "GatewayAdmissionPolicy": lambda *_args: object(),
             "checkpoint_dsn": lambda url: "postgresql://u:p@h/db",
             "CHECKPOINT_SETUP_LOCK_ID": CHECKPOINT_SETUP_LOCK_ID,
             "dict_row": row_factory,
@@ -444,6 +470,9 @@ class LifespanTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertLess(event_names.index("engine_begin"), event_names.index("setup_lock"))
         self.assertLess(event_names.index("setup_lock"), event_names.index("create_tables"))
+        create_tables = next(item for item in events if isinstance(item, tuple) and item[0] == "create_tables")
+        self.assertEqual([table.name for table in create_tables[2]["tables"]], ["chat_messages"])
+        self.assertLess(event_names.index("create_tables"), event_names.index("check_run_schema"))
         self.assertLess(event_names.index("create_tables"), event_names.index("pool_open"))
         self.assertLess(event_names.index("saver_setup"), event_names.index("engine_end"))
         self.assertLess(event_names.index("engine_end"), event_names.index("build_agent"))
@@ -454,6 +483,32 @@ class LifespanTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(events.index("pool_open"), events.index("saver_setup"))
         self.assertLess(events.index("saver_setup"), events.index("build_agent"))
         self.assertLess(events.index("build_agent"), events.index("pool_close"))
+        self.assertEqual(events[-1], "engine_dispose")
+
+    async def test_missing_run_migration_prevents_startup(self):
+        manager, app, events, *_ = self.build_fixture(missing_run_schema=True)
+        with self.assertRaisesRegex(RuntimeError, "20261117_agent_runs.sql"):
+            async with manager:
+                pass
+        self.assertNotIn("pool_create", events)
+        self.assertEqual(events[-1], "engine_dispose")
+
+    async def test_missing_usage_migration_prevents_startup(self):
+        manager, app, events, *_ = self.build_fixture(missing_usage_schema=True)
+        with self.assertRaisesRegex(RuntimeError, "M3 gateway_usage"):
+            async with manager:
+                pass
+        self.assertNotIn("pool_create", events)
+        self.assertEqual(events[-1], "engine_dispose")
+
+    async def test_enabled_gateway_requires_budget_migration(self):
+        manager, _app, events, *_ = self.build_fixture(
+            gateway_enabled=True, missing_budget_schema=True,
+        )
+        with self.assertRaisesRegex(RuntimeError, "20261124_gateway_budget_reservations.sql"):
+            async with manager:
+                pass
+        self.assertNotIn("pool_create", events)
         self.assertEqual(events[-1], "engine_dispose")
 
     async def test_lock_pool_open_failure_closes_both_pools(self):
