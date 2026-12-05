@@ -292,12 +292,21 @@ def run_dataset(dataset_path: Path, output_path: Path, *, base_url: str, timeout
     observations = []
     for case in cases:
         _validate_case(case)
+        session_request = urllib.request.Request(
+            base_url.rstrip('/') + '/api/sessions',
+            data=b'{"title":"isolated evaluation"}',
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+            method="POST",
+        )
+        with urllib.request.urlopen(session_request, timeout=timeout) as response:
+            session_id = json.loads(response.read().decode('utf-8'))['data']['id']
         body = json.dumps({
             "message": case["message"],
-            "session_id": f"eval-{uuid.uuid4()}",
+            "session_id": session_id,
+            "request_id": str(uuid.uuid4()),
         }, ensure_ascii=False).encode("utf-8")
         request = urllib.request.Request(
-            base_url.rstrip("/") + "/chat",
+            base_url.rstrip("/") + "/api/chat",
             data=body,
             headers={
                 "Content-Type": "application/json",

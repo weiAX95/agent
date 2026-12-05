@@ -1,4 +1,6 @@
 import os
+import sys
+import types
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -6,6 +8,55 @@ from src.agent import knowledge_store as store
 
 
 class RetrievalBoundsTests(unittest.TestCase):
+    def test_rerank_orders_candidates_without_dropping_metadata(self):
+        from src.agent.rag import rerank as rerank_module
+
+        candidates = [{'chunk_id': 'a', 'text': 'first'},
+                      {'chunk_id': 'b', 'text': 'second'}]
+        model = SimpleNamespace(compute_score=lambda pairs: [0.2, 0.9])
+        with patch.object(rerank_module, 'get_reranker', return_value=model):
+            result = rerank_module.rerank('query', candidates, top_n=1)
+        self.assertEqual(result[0]['chunk_id'], 'b')
+        self.assertEqual(result[0]['rerank_score'], 0.9)
+        self.assertEqual(result[0]['text'], 'second')
+
+    def test_rerank_accepts_scalar_or_singleton_sequence_score(self):
+        from src.agent.rag import rerank as rerank_module
+
+        candidate = {'chunk_id': 'one', 'text': 'evidence'}
+        for score in (0.75, [0.75]):
+            with self.subTest(score=score), patch.object(
+                rerank_module, 'get_reranker',
+                return_value=SimpleNamespace(compute_score=lambda _pairs: score),
+            ):
+                result = rerank_module.rerank('query', [candidate], top_n=1)
+            self.assertEqual(result[0]['rerank_score'], 0.75)
+
+    def test_rerank_rejects_score_count_mismatch(self):
+        from src.agent.rag import rerank as rerank_module
+
+        candidates = [{'text': 'first'}, {'text': 'second'}]
+        with patch.object(
+            rerank_module, 'get_reranker',
+            return_value=SimpleNamespace(compute_score=lambda _pairs: [0.5]),
+        ), self.assertRaisesRegex(ValueError, '评分数量'):
+            rerank_module.rerank('query', candidates, top_n=2)
+
+    def test_enabled_rerank_uses_expanded_candidates_and_keeps_output_limit(self):
+        candidate = {'document_id': 'live', 'revision': 'new', 'chunk_id': 'one',
+                     'page': 1, 'text': '有效事实', 'title': 'doc', 'score': .8}
+        rerank_module = types.ModuleType('src.agent.rag.rerank')
+        rerank_module.rerank = lambda query, candidates, top_n: candidates[:top_n]
+        with patch.dict(os.environ, {'KNOWLEDGE_RERANK_ENABLED': '1',
+                                     'KNOWLEDGE_RETRIEVAL_MODE': 'vector',
+                                     'KNOWLEDGE_EXPAND_NEIGHBORS': '0'}), \
+             patch.dict(sys.modules, {'src.agent.rag.rerank': rerank_module}), \
+             patch.object(store, '_search_vector_chunks', return_value=[candidate] * 30) as search:
+            hits = store.search_knowledge_chunks('问题', limit=5)
+        search.assert_called_once_with('问题', 30, None)
+        self.assertEqual(len(hits), 5)
+        self.assertEqual(store.last_retrieval.get()['rerank_candidates'], 30)
+
     def test_expands_window_to_1000_filters_old_revisions_and_reports_work(self):
         valid = {'entity':{'document_id':'live','revision':'new','chunk_index':900,'filename':'doc',
                  'page':1,'text':'有效事实'},'id':'live-chunk','distance':.8}

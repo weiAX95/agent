@@ -1,0 +1,40 @@
+name: Unified evaluation report
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  evaluate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install offline dependencies
+        run: python -m pip install pydantic==2.13.5 'sqlalchemy[asyncio]==2.0.52' langchain==1.4.0 langchain-core==1.6.2 langgraph==1.2.11 starlette==0.52.1 fastapi==0.141.1 aiosqlite==0.22.1 pypdf==6.16.2 python-docx==1.2.0 langchain-text-splitters==1.1.2 pydantic-settings==2.15.0 python-dotenv==1.2.3 PyJWT==2.15.1 python-multipart==0.0.32 openai==2.54.0 httpx==0.28.1
+      - name: Validate and run synthetic component cases
+        env:
+          DATABASE_URL: 'sqlite+aiosqlite:///:memory:'
+          JWT_SIGNING_KEY: 'offline-test-only-key-never-use-in-production'
+          JWT_VERIFYING_KEY: 'offline-test-only-key-never-use-in-production'
+          JWT_ISSUER: 'offline-tests'
+          JWT_AUDIENCE: 'offline-tests'
+        run: |
+          python -m unittest discover -s tests -p 'test_unified_eval.py' -q
+          python -m tools.unified_eval validate
+          python -m tools.unified_eval run --out output/unified/ci-run.json
+          python -m tools.unified_eval report --run output/unified/ci-run.json --out output/unified/ci-report.json
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unified-evaluation-report
+          path: output/unified/ci-report.*
+          if-no-files-found: warn

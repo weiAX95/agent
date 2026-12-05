@@ -1,0 +1,84 @@
+{
+  "schema_version": 1,
+  "fixtures": {
+    "chat-v1": {
+      "source": "fictional",
+      "users": [
+        "alice-fixture",
+        "bob-fixture"
+      ],
+      "sessions": [
+        "shared-session",
+        "new-session"
+      ],
+      "memories": [
+        {
+          "id": "mem-name-a",
+          "owner": "alice-fixture",
+          "key": "user_name",
+          "text": "我叫云杉甲"
+        },
+        {
+          "id": "mem-job-a",
+          "owner": "alice-fixture",
+          "key": "current_job",
+          "text": "我在虚构实验室做资料整理"
+        },
+        {
+          "id": "mem-name-b",
+          "owner": "bob-fixture",
+          "key": "user_name",
+          "text": "我叫云杉乙"
+        }
+      ]
+    },
+    "knowledge-v1": {
+      "source": "fictional",
+      "documents": [
+        "handbook",
+        "devices",
+        "policy_a",
+        "policy_b",
+        "cross_page"
+      ],
+      "corpus": "../rag/dataset.json"
+    },
+    "api-v1": {
+      "source": "fictional",
+      "users": [
+        "alice-fixture",
+        "bob-fixture"
+      ],
+      "sessions": [
+        "shared-session"
+      ],
+      "request_ids": [
+        "00000000-0000-4000-8000-000000000001",
+        "00000000-0000-4000-8000-000000000002"
+      ]
+    },
+    "gateway-v1": {
+      "source": "fictional",
+      "profiles": [
+        "default",
+        "backup"
+      ],
+      "upstream": "fake://provider"
+    },
+    "lifecycle-v1": {
+      "source": "fictional",
+      "documents": [
+        {
+          "key": "handbook",
+          "revision": "rev-1",
+          "text": "虚构手册第一版。"
+        },
+        {
+          "key": "handbook",
+          "revision": "rev-2",
+          "text": "虚构手册第二版。"
+        }
+      ]
+    }
+  }
+}
