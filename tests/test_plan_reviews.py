@@ -2,7 +2,7 @@
 
 import unittest
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
@@ -110,6 +110,28 @@ class PlanReviewContextTests(unittest.IsolatedAsyncioTestCase):
             listed = await client.get(path)
         self.assertEqual(created.status_code, 403)
         self.assertEqual(listed.status_code, 403)
+
+    async def test_review_uses_latest_record_of_each_kind_for_its_owner(self):
+        start = datetime(2026, 12, 5, tzinfo=UTC)
+        async with self.sessions() as db:
+            db.add_all([
+                TaskProgressEntry(id=uuid.uuid4(), task_id=self.first_id,
+                                  owner_id=self.owner, kind="progress",
+                                  summary="开始联调", created_at=start),
+                TaskProgressEntry(id=uuid.uuid4(), task_id=self.first_id,
+                                  owner_id=self.owner, kind="progress",
+                                  summary="完成联调", created_at=start + timedelta(minutes=2)),
+                TaskProgressEntry(id=uuid.uuid4(), task_id=self.first_id,
+                                  owner_id=self.owner, kind="result",
+                                  summary="接口返回 200", created_at=start + timedelta(minutes=1)),
+                TaskProgressEntry(id=uuid.uuid4(), task_id=self.first_id,
+                                  owner_id=self.other, kind="result",
+                                  summary="不属于此用户", created_at=start + timedelta(minutes=3)),
+            ])
+            await db.commit()
+        task = (await self.get()).json()["data"]["topics"][0]["tasks"][0]
+        self.assertEqual(task["progress_summary"], "完成联调")
+        self.assertEqual(task["result_summary"], "接口返回 200")
 
 
 if __name__ == "__main__":
