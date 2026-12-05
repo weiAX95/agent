@@ -44,6 +44,7 @@ jobs:
           python -m unittest discover -s tests -p 'test_plan_drafts.py' -v
           python -m unittest discover -s tests -p 'test_plan_confirmation.py' -v
           python -m unittest discover -s tests -p 'test_daily_progress.py' -v
+          python -m unittest discover -s tests -p 'test_plan_reviews.py' -v
           python -m unittest discover -s tests -p 'test_run_policy.py' -v
           python -m unittest discover -s tests -p 'test_run_storage.py' -v
           python -m unittest discover -s tests -p 'test_usage_pricing.py' -v

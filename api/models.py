@@ -475,6 +475,26 @@ class Task(Base):
     }
 
 
+class TaskProgressEntry(Base):
+    """用户提交的不可变任务进展或成果记录。"""
+
+    __tablename__ = "task_progress_entries"
+    __table_args__ = (
+        CheckConstraint("kind IN ('progress', 'result')", name="ck_task_progress_entries_kind"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    task_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("tasks.id", ondelete="CASCADE"), nullable=False, index=True,
+    )
+    owner_id: Mapped[str] = mapped_column(String, nullable=False, index=True)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    summary: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(),
+    )
+
+
 class PlanDraftConfirmation(Base):
     """确认请求的持久凭据；同一用户和确认 ID 永远只对应一条路径。"""
 
