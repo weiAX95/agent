@@ -1,8 +1,11 @@
 """T6 复盘事实：仅读取当前用户的真实任务状态。"""
 
+import json
 import unittest
 import uuid
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
@@ -13,6 +16,7 @@ from api.db import get_db
 from api.models import LearningPath, Task, TaskProgressEntry, Topic
 from api.routers.plan_reviews import router
 from api.routers.tasks import router as task_router
+from src.agent.task_tool import read_plan_review
 
 
 class PlanReviewContextTests(unittest.IsolatedAsyncioTestCase):
@@ -132,6 +136,27 @@ class PlanReviewContextTests(unittest.IsolatedAsyncioTestCase):
         task = (await self.get()).json()["data"]["topics"][0]["tasks"][0]
         self.assertEqual(task["progress_summary"], "完成联调")
         self.assertEqual(task["result_summary"], "接口返回 200")
+
+    async def test_chat_review_tool_uses_runtime_owner_and_requests_plan_selection(self):
+        async def call(owner, path_id=None):
+            with patch("src.agent.task_tool.AsyncSessionLocal", self.sessions):
+                raw = await read_plan_review.coroutine(
+                    path_id=path_id,
+                    runtime=SimpleNamespace(context={"user_id": owner}),
+                )
+            return json.loads(raw)
+
+        self.assertEqual((await call(self.owner))["data"]["path_id"], str(self.path_id))
+        self.assertEqual((await call(self.other))["status"], "no_plan")
+        self.assertEqual((await call(self.other, str(self.path_id)))["status"], "not_found")
+        self.assertEqual((await call(self.owner, "invalid"))["status"], "invalid_plan")
+        async with self.sessions() as db:
+            db.add(LearningPath(id=uuid.uuid4(), owner_id=self.owner, title="第二个计划"))
+            await db.commit()
+        multiple = await call(self.owner)
+        self.assertEqual(multiple["status"], "needs_selection")
+        self.assertEqual(len(multiple["plans"]), 2)
+        self.assertEqual((await call(self.owner, str(self.path_id)))["status"], "ok")
 
 
 if __name__ == "__main__":
