@@ -16,6 +16,7 @@ from src.agent.memory.decisions import (
 from src.agent.memory.store import replace_memory, save_to_memory
 from src.agent.progress_tool import progress_tool
 from src.agent.research_agent import build_research_tool
+from src.agent.task_tool import read_today_tasks
 from src.agent.web_tools import fetch_webpage, search_knowledge_base, search_web
 
 os.environ["LANGSMITH_PROJECT"] = "agent-with-memory"
@@ -41,7 +42,7 @@ def build_agent(checkpointer, profile: str | None = None, initialize: bool = Tru
     # 调用 research 时，模型给出 query；工具返回 JSON，作为 ToolMessage 进入主 Agent 的消息流。
     return create_agent(
         model=llm,
-        tools=[research, progress_tool],
+        tools=[research, progress_tool, read_today_tasks],
         checkpointer=checkpointer,
         middleware=[
             conversation_prompt,
@@ -50,6 +51,9 @@ def build_agent(checkpointer, profile: str | None = None, initialize: bool = Tru
             ),
             ToolCallLimitMiddleware(
                 tool_name="report_progress", run_limit=6, exit_behavior="continue"
+            ),
+            ToolCallLimitMiddleware(
+                tool_name="read_today_tasks", run_limit=2, exit_behavior="continue"
             ),
         ],
     )
