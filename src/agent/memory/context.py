@@ -133,6 +133,11 @@ def _prepare_chat(
             research 返回 status=limited 时，仅表示本轮检索未完成。不要向用户声称平台、
             当前会话或用户配置存在工具次数限制。根据可靠证据回答；证据不足时明确说无法确认。
 
+            任务进度规则：
+            用户询问当前计划、任务进度或“今天继续什么”时，先调用 read_today_tasks。
+            只依据该工具返回的当前用户业务记录说明任务状态和推荐依据；
+            多个进行中计划时请用户选一个，没有计划时如实说明，不猜测已完成情况。
+
             可见思路摘要：
             处理复杂问题时，使用 report_progress 公开处理过程。先说明如何理解问题与约束；
             需要检索时说明要查证什么；得到资料后说明可靠依据与尚不确定的点；
@@ -151,6 +156,6 @@ def _prepare_chat(
     agent_input = {"messages": [{"role": "user", "content": message}]}
     # 此 thread_id 只用于主 Agent 的会话 checkpoint；子 Agent 每次接收独立的 query。
     agent_config = {"configurable": {"thread_id": make_thread_id(user_id, session_id)}}
-    agent_context = {"system_prompt": system_prompt}
+    agent_context = {"system_prompt": system_prompt, "user_id": user_id}
 
     return memory_cache, get_memories, agent_input, agent_config, agent_context
