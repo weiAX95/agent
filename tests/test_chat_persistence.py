@@ -7,10 +7,11 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from langgraph.errors import GraphRecursionError
 
 from api.chat_stream import ChatRequest, persisted_chat_response
-from api.models import AgentRun, ChatLog, ChatMessage, ChatRunEvent
+from api.models import AgentRun, ChatLog, ChatMessage, ChatRunEvent, User
 from api.routers.sessions import chat_session_messages
 from fastapi import HTTPException
 import test_chat_storage as storage_tests
@@ -307,6 +308,23 @@ class ChatPersistenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(cancelled.is_set())
         await self.db.refresh(turn.assistant)
         self.assertEqual(turn.assistant.status, "stopped")
+
+    async def test_stopped_result_recovers_a_failed_database_transaction(self):
+        turn = await self.begin()
+
+        async def model(**_kwargs):
+            # A cancelled write can leave the request's session requiring rollback.
+            turn.db.add(User(id=uuid.uuid4(), username="alice",
+                             hashed_password="not-a-real-password"))
+            with self.assertRaises(IntegrityError):
+                await turn.db.flush()
+            return "stopped", "部分内容"
+
+        body = await self.body(self.response(turn, model))
+        self.assertIn("event: stopped", body)
+        await self.db.refresh(turn.assistant)
+        self.assertEqual(turn.assistant.status, "stopped")
+        self.assertEqual((await self.db.get(AgentRun, turn.run_id)).status, "cancelled")
 
     async def test_input_rejects_missing_request_id_and_blank_message(self):
         from pydantic import ValidationError
