@@ -3,11 +3,15 @@
 import unittest
 import uuid
 import json
+import warnings
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
+from langchain.agents import create_agent
+from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+from langchain_core.messages import AIMessage
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from api.auth import get_current_user
@@ -121,6 +125,27 @@ class DailyProgressTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(multiple["plans"]), 2)
         selected = await tool_call(self.owner, str(self.path_id))
         self.assertEqual(selected["status"], "ok")
+
+    async def test_chat_agent_passes_trusted_runtime_owner_to_task_tool(self):
+        class ToolFake(FakeMessagesListChatModel):
+            def bind_tools(self, tools, **kwargs):
+                return self
+
+        model = ToolFake(responses=[
+            AIMessage(content="", tool_calls=[{"name": "read_today_tasks", "args": {}, "id": "call-t5"}]),
+            AIMessage(content="根据保存的任务继续处理。"),
+        ])
+        agent = create_agent(model=model, tools=[read_today_tasks])
+        with patch("src.agent.task_tool.AsyncSessionLocal", self.sessions), warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="Pydantic serializer warnings")
+            result = await agent.ainvoke(
+                {"messages": [{"role": "user", "content": "今天继续什么"}]},
+                context={"user_id": self.owner, "system_prompt": "测试"},
+            )
+        tool_messages = [message for message in result["messages"] if message.type == "tool"]
+        self.assertEqual(len(tool_messages), 1)
+        self.assertEqual(json.loads(tool_messages[0].content)["data"]["suggestion"]["task_id"],
+                         str(self.first_id))
 
 
 if __name__ == "__main__":
