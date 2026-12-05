@@ -1,0 +1,79 @@
+"""T6 复盘事实：仅读取当前用户的真实任务状态。"""
+
+import unittest
+import uuid
+from datetime import UTC, datetime
+
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from api.auth import get_current_user
+from api.db import get_db
+from api.models import LearningPath, Task, Topic
+from api.routers.plan_reviews import router
+
+
+class PlanReviewContextTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.owner = str(uuid.uuid4())
+        self.other = str(uuid.uuid4())
+        self.path_id = uuid.uuid4()
+        self.engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        async with self.engine.begin() as conn:
+            for table in (LearningPath.__table__, Topic.__table__, Task.__table__):
+                await conn.run_sync(table.create)
+        self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
+        async with self.sessions() as db:
+            path = LearningPath(id=self.path_id, owner_id=self.owner,
+                                title="学习 FastAPI", expected_weeks=4)
+            topic = Topic(id=uuid.uuid4(), title="接口", order_index=0)
+            topic.tasks.extend([
+                Task(id=uuid.uuid4(), title="实现接口", status="done", order_index=0,
+                     completed_at=datetime(2026, 12, 5, tzinfo=UTC),
+                     deliverable="接口文件"),
+                Task(id=uuid.uuid4(), title="编写测试", status="todo", order_index=1),
+            ])
+            path.topics.append(topic)
+            db.add(path)
+            await db.commit()
+        self.app = FastAPI()
+        self.app.include_router(router)
+        self.app.dependency_overrides[get_current_user] = lambda: {"user_id": self.owner}
+
+        async def session_override():
+            async with self.sessions() as db:
+                yield db
+
+        self.app.dependency_overrides[get_db] = session_override
+
+    async def asyncTearDown(self):
+        await self.engine.dispose()
+
+    async def get(self, path_id=None):
+        async with AsyncClient(transport=ASGITransport(app=self.app),
+                               base_url="http://test") as client:
+            return await client.get(f"/api/paths/{path_id or self.path_id}/review-context")
+
+    async def test_snapshot_reports_saved_progress_without_inventing_results(self):
+        response = await self.get()
+        self.assertEqual(response.status_code, 200)
+        context = response.json()["data"]
+        self.assertEqual(context["counts"], {"todo": 1, "in_progress": 0, "done": 1})
+        tasks = context["topics"][0]["tasks"]
+        self.assertEqual([task["title"] for task in tasks], ["实现接口", "编写测试"])
+        self.assertEqual(tasks[0]["status"], "done")
+        self.assertIsNotNone(tasks[0]["completed_at"])
+        self.assertIsNone(tasks[0]["result_summary"])
+        self.assertIn("没有实际成果记录", context["evidence_note"])
+        async with self.sessions() as db:
+            self.assertEqual((await db.get(Task, uuid.UUID(tasks[0]["id"]))).status, "done")
+
+    async def test_missing_and_other_users_plan_are_not_returned(self):
+        self.assertEqual((await self.get(uuid.uuid4())).status_code, 404)
+        self.app.dependency_overrides[get_current_user] = lambda: {"user_id": self.other}
+        self.assertEqual((await self.get()).status_code, 403)
+
+
+if __name__ == "__main__":
+    unittest.main()
