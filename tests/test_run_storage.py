@@ -5,9 +5,13 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.exc import IntegrityError
 
 from api.models import AgentRun
-from api.run_storage import mark_run_recovery_required, new_run, record_run_step, transition_run
+from api.run_storage import (
+    mark_run_recovery_required, new_plan_draft_run, new_run, record_run_step,
+    transition_run,
+)
 from src.agent.run_policy import RunLimits, RunStatus
 
 
@@ -41,6 +45,29 @@ class RunStorageTests(unittest.IsolatedAsyncioTestCase):
             await db.refresh(run)
             self.assertEqual(run.status, RunStatus.CANCELLED)
             self.assertIsNotNone(run.finished_at)
+
+    async def test_plan_draft_run_has_no_chat_or_plan_records(self):
+        owner, request_id = uuid.uuid4(), uuid.uuid4()
+        run = new_plan_draft_run(owner, request_id, RunLimits(max_steps=1))
+        async with self.sessions() as db:
+            db.add(run)
+            await db.commit()
+            await db.refresh(run)
+            self.assertEqual(run.run_kind, "plan_draft")
+            self.assertIsNone(run.session_id)
+            self.assertIsNone(run.assistant_message_id)
+            self.assertTrue(await transition_run(db, run.id, RunStatus.CREATED, RunStatus.RUNNING))
+            self.assertTrue(await transition_run(db, run.id, RunStatus.RUNNING, RunStatus.SUCCEEDED))
+            await db.commit()
+
+        # 聊天 Run 的消息外键仍由数据库约束，不能借新类型绕开。
+        invalid = new_plan_draft_run(owner, uuid.uuid4(), RunLimits(max_steps=1))
+        invalid.run_kind = "chat"
+        async with self.sessions() as db:
+            db.add(invalid)
+            with self.assertRaises(IntegrityError):
+                await db.commit()
+            await db.rollback()
 
     async def test_invalid_transition_rejected(self):
         async with self.sessions() as db:

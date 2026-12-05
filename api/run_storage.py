@@ -18,7 +18,19 @@ def new_run(owner_id: uuid.UUID, session_id: uuid.UUID, request_id: uuid.UUID,
     return AgentRun(
         id=uuid.uuid4(), owner_id=owner_id, session_id=session_id,
         request_id=request_id, assistant_message_id=assistant_message_id,
-        status=RunStatus.CREATED, max_steps=limits.max_steps,
+        run_kind="chat", status=RunStatus.CREATED, max_steps=limits.max_steps,
+        deadline_at=now + timedelta(seconds=limits.timeout_seconds),
+    )
+
+
+def new_plan_draft_run(owner_id: uuid.UUID, request_id: uuid.UUID,
+                       limits: RunLimits, now: datetime | None = None) -> AgentRun:
+    """草稿模型调用只写运行和费用事实，不创建聊天或正式计划记录。"""
+    now = now or datetime.now(UTC)
+    return AgentRun(
+        id=uuid.uuid4(), owner_id=owner_id, request_id=request_id,
+        run_kind="plan_draft", status=RunStatus.CREATED,
+        max_steps=limits.max_steps,
         deadline_at=now + timedelta(seconds=limits.timeout_seconds),
     )
 

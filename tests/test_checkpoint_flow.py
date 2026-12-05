@@ -346,7 +346,9 @@ class TokenUsagePayloadTests(unittest.TestCase):
 class LifespanTests(unittest.IsolatedAsyncioTestCase):
     def build_fixture(self, *, setup_fails=False, lock_pool_open_fails=False,
                       missing_run_schema=False, missing_usage_schema=False,
-                      missing_budget_schema=False, gateway_enabled=False):
+                      missing_budget_schema=False, missing_nonchat_schema=False,
+                      missing_plan_confirmation_schema=False,
+                      gateway_enabled=False):
         from src.agent.checkpoint import CHECKPOINT_SETUP_LOCK_ID
 
         events = []
@@ -366,6 +368,10 @@ class LifespanTests(unittest.IsolatedAsyncioTestCase):
                 if missing_usage_schema and "gateway_model_calls" in statement:
                     return False
                 if missing_budget_schema and "gateway_budget_accounts" in statement:
+                    return False
+                if missing_nonchat_schema and "run_kind" in statement:
+                    return False
+                if missing_plan_confirmation_schema and "plan_draft_confirmations" in statement:
                     return False
                 return None if missing_run_schema else "agent_runs"
 
@@ -488,6 +494,24 @@ class LifespanTests(unittest.IsolatedAsyncioTestCase):
     async def test_missing_run_migration_prevents_startup(self):
         manager, app, events, *_ = self.build_fixture(missing_run_schema=True)
         with self.assertRaisesRegex(RuntimeError, "20261117_agent_runs.sql"):
+            async with manager:
+                pass
+        self.assertNotIn("pool_create", events)
+        self.assertEqual(events[-1], "engine_dispose")
+
+    async def test_missing_nonchat_run_migration_prevents_startup(self):
+        manager, _app, events, *_ = self.build_fixture(missing_nonchat_schema=True)
+        with self.assertRaisesRegex(RuntimeError, "20261204_gateway_nonchat_runs.sql"):
+            async with manager:
+                pass
+        self.assertNotIn("pool_create", events)
+        self.assertEqual(events[-1], "engine_dispose")
+
+    async def test_missing_plan_confirmation_migration_prevents_startup(self):
+        manager, _app, events, *_ = self.build_fixture(
+            missing_plan_confirmation_schema=True,
+        )
+        with self.assertRaisesRegex(RuntimeError, "20261204_plan_draft_confirmations.sql"):
             async with manager:
                 pass
         self.assertNotIn("pool_create", events)

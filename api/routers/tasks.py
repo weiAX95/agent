@@ -3,12 +3,13 @@ from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.auth import get_current_user
 from api.db import get_db
 from api.models import LearningPath, Task, Topic
+from api.task_progress import describe_next_task
 
 router = APIRouter(prefix="/api", tags=["tasks"])
 
@@ -22,6 +23,7 @@ class CreateTaskRequest(BaseModel):
 
 class UpdateStatusRequest(BaseModel):
     status: str  # todo | in_progress | done
+    expected_status: str | None = None
 
 
 async def _verify_task_ownership(
@@ -96,14 +98,36 @@ async def update_task_status(
 ):
     task = await _verify_task_ownership(task_id, current_user["user_id"], db)
 
+    if req.expected_status is not None and req.expected_status != task.status:
+        raise HTTPException(status_code=409, detail="任务状态已变化，请刷新后重试")
     allowed = Task.VALID_TRANSITIONS.get(task.status, set())
     if req.status not in allowed:
         raise HTTPException(
             status_code=400, detail=f"不能从 {task.status} 跳转到 {req.status}"
         )
 
-    task.status = req.status
-    task.completed_at = datetime.now(UTC) if req.status == "done" else None
+    previous_status = task.status
+    changed = await db.execute(
+        update(Task).where(Task.id == task_id, Task.status == previous_status).values(
+            status=req.status,
+            completed_at=datetime.now(UTC) if req.status == "done" else None,
+            updated_at=datetime.now(UTC),
+        )
+    )
+    if changed.rowcount != 1:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="任务状态已变化，请刷新后重试")
     await db.commit()
     await db.refresh(task)
     return {"code": 0, "data": task, "message": "ok"}
+
+
+@router.get("/paths/{path_id}/today")
+async def next_task_for_path(
+    path_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """只根据已保存的任务状态推荐下一项，不推断实际完成情况。"""
+    return {"code": 0, "data": await describe_next_task(
+        db, path_id, current_user["user_id"]), "message": "ok"}

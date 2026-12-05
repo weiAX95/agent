@@ -13,22 +13,13 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.responses import StreamingResponse
 
 from api.chat_storage import ChatTurn
+from api.gateway_errors import GATEWAY_ERROR_MESSAGES
 from src.agent.model_gateway import MODEL_ERROR_MESSAGES, classify_model_error
 from src.agent.llm import active_model_profile
 from src.agent.physical_transport import MeteredRun, active_metered_run
 from src.agent.run_policy import RunLimitError
 
 logger = logging.getLogger(__name__)
-
-GATEWAY_ERROR_MESSAGES = {
-    "GATEWAY_RPM_EXCEEDED": "请求过于频繁，请稍后重试。",
-    "GATEWAY_CONCURRENCY_EXCEEDED": "当前并发请求已满，请稍后重试。",
-    "GATEWAY_RUN_ALREADY_ADMITTED": "本次执行已申请过准入，请勿重复发起。",
-    "GATEWAY_ADMISSION_UNAVAILABLE": "网关准入暂不可用，请稍后重试。",
-    "GATEWAY_BUDGET_NOT_CONFIGURED": "当前账户尚未配置模型预算。",
-    "GATEWAY_BUDGET_EXCEEDED": "当前预算额度不足。",
-}
-
 
 class ChatRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")

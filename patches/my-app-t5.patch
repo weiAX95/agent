@@ -1,0 +1,303 @@
+diff --git a/src/components/PlanDraftPanel.tsx b/src/components/PlanDraftPanel.tsx
+index c389589..73c648a 100644
+--- a/src/components/PlanDraftPanel.tsx
++++ b/src/components/PlanDraftPanel.tsx
+@@ -1,8 +1,8 @@
+ import { useEffect, useRef, useState, type FormEvent } from 'react';
+ import {
+   ChatApiError, confirmPlanDraft, createPlanDraft, getPlanDraftConfirmation,
+-  isAbortError, isUnauthorizedError, listSavedPlans,
+-  type ConfirmPlanDraftRequest, type PlanDraft, type SavedPlan,
++  getTodayAdvice, isAbortError, isUnauthorizedError, listSavedPlans, updateSavedTaskStatus,
++  type ConfirmPlanDraftRequest, type PlanDraft, type SavedPlan, type TaskStatus, type TodayAdvice,
+ } from '../lib/api';
+ import PlanEditor from './PlanEditor';
+ 
+@@ -42,14 +42,46 @@ function readPending(ownerId: string): ConfirmPlanDraftRequest | null {
+   } catch { return null; }
+ }
+ 
+-function SavedPlanCard({ plan }: { plan: SavedPlan }) {
++const nextStatuses: Record<TaskStatus, { status: TaskStatus; label: string }[]> = {
++  todo: [{ status: 'in_progress', label: '开始' }],
++  in_progress: [{ status: 'done', label: '标记完成' }, { status: 'todo', label: '退回待办' }],
++  done: [{ status: 'in_progress', label: '继续处理' }],
++};
++const statusLabels: Record<TaskStatus, string> = {
++  todo: '待办', in_progress: '进行中', done: '已完成',
++};
++
++function SavedPlanCard({ plan, busyTask, busyAdvice, advice, onStatusChange, onAskToday }: {
++  plan: SavedPlan; busyTask: string; busyAdvice: boolean; advice: TodayAdvice | undefined;
++  onStatusChange: (taskId: string, current: TaskStatus, next: TaskStatus) => void;
++  onAskToday: (planId: string) => void;
++}) {
++  const tasks = plan.topics.flatMap(topic => topic.tasks);
++  const done = tasks.filter(task => task.status === 'done').length;
+   return <details className="rounded-xl border border-white/10 p-3 text-sm">
+     <summary className="cursor-pointer font-medium text-cyan-200">{plan.title} · {plan.expectedWeeks} 周</summary>
+     <p className="mt-2 text-slate-300">{plan.summary}</p>
++    <p className="mt-2 text-xs text-slate-300">已完成 {done}/{tasks.length} 项。状态以保存的任务记录为准。</p>
++    <button type="button" disabled={busyAdvice} onClick={() => onAskToday(plan.id)}
++      className="mt-2 rounded-lg border border-cyan-400/40 px-3 py-1 text-xs text-cyan-200 disabled:opacity-50">
++      {busyAdvice ? '正在读取…' : '今天继续什么？'}
++    </button>
++    {advice && <div className="mt-2 rounded-lg bg-slate-900/60 p-2 text-xs" role="status">
++      <p>{advice.reason}</p>
++      {advice.suggestion && <p className="mt-1">{advice.suggestion.topicTitle} · {advice.suggestion.title}
++        {advice.suggestion.deliverable && `；产出：${advice.suggestion.deliverable}`}
++        {advice.suggestion.doneCriteria && `；完成标准：${advice.suggestion.doneCriteria}`}</p>}
++    </div>}
+     {plan.topics.map(topic => <section key={topic.id} className="mt-3">
+       <h4 className="font-medium text-slate-100">{topic.title}</h4>
+       <ol className="mt-1 list-decimal space-y-2 pl-5">{topic.tasks.map(task => <li key={task.id}>
+         <strong>{task.title}</strong><div>产出：{task.deliverable}</div><div>完成标准：{task.doneCriteria}</div>
++        <div className="mt-1 flex flex-wrap items-center gap-2">
++          <span>状态：{statusLabels[task.status]}</span>
++          {nextStatuses[task.status].map(action => <button key={action.status} type="button"
++            disabled={Boolean(busyTask)} onClick={() => onStatusChange(task.id, task.status, action.status)}
++            className="rounded border border-white/20 px-2 py-0.5 text-xs disabled:opacity-50">{action.label}</button>)}
++        </div>
+       </li>)}</ol>
+     </section>)}
+   </details>;
+@@ -68,6 +100,10 @@ export default function PlanDraftPanel({ accessToken, ownerId, onUnauthorized }:
+   const [savedPlans, setSavedPlans] = useState<SavedPlan[]>([]);
+   const [error, setError] = useState(() => readPending(ownerId) ? '上次保存结果待核对。请查询结果或用同一次确认重试。' : '');
+   const [listError, setListError] = useState('');
++  const [taskError, setTaskError] = useState('');
++  const [busyTask, setBusyTask] = useState('');
++  const [busyAdvice, setBusyAdvice] = useState('');
++  const [adviceByPlan, setAdviceByPlan] = useState<Record<string, TodayAdvice>>({});
+   const [loading, setLoading] = useState(false);
+   const [saving, setSaving] = useState(false);
+   const [checking, setChecking] = useState(false);
+@@ -107,6 +143,45 @@ export default function PlanDraftPanel({ accessToken, ownerId, onUnauthorized }:
+     setSavedPlans(items => [plan, ...items.filter(item => item.id !== plan.id)]);
+   }
+ 
++  async function refreshSavedPlans() {
++    const items = await listSavedPlans(accessToken);
++    if (currentToken.current === accessToken) { setSavedPlans(items); setListError(''); }
++  }
++
++  async function changeTaskStatus(taskId: string, current: TaskStatus, next: TaskStatus) {
++    if (busyTask) return;
++    setBusyTask(taskId); setTaskError('');
++    try {
++      await updateSavedTaskStatus(accessToken, taskId, next, current);
++      if (currentToken.current !== accessToken) return;
++      setAdviceByPlan({});
++      await refreshSavedPlans();
++    } catch (cause) {
++      if (currentToken.current !== accessToken) return;
++      if (isUnauthorizedError(cause)) onUnauthorized();
++      else {
++        setTaskError(cause instanceof ChatApiError && cause.status === 409
++          ? '任务状态已被其他会话修改，已重新读取。' :
++          '状态更新或重新读取失败，请刷新后核对实际状态。');
++        try { await refreshSavedPlans(); } catch { /* Keep the original error visible. */ }
++      }
++    } finally { if (currentToken.current === accessToken) setBusyTask(''); }
++  }
++
++  async function askToday(planId: string) {
++    if (busyAdvice) return;
++    setBusyAdvice(planId); setTaskError('');
++    try {
++      const advice = await getTodayAdvice(accessToken, planId);
++      if (currentToken.current === accessToken)
++        setAdviceByPlan(items => ({ ...items, [planId]: advice }));
++    } catch (cause) {
++      if (currentToken.current !== accessToken) return;
++      if (isUnauthorizedError(cause)) onUnauthorized();
++      else setTaskError(cause instanceof Error ? cause.message : '今日任务读取失败。');
++    } finally { if (currentToken.current === accessToken) setBusyAdvice(''); }
++  }
++
+   async function submit(event: FormEvent<HTMLFormElement>) {
+     event.preventDefault();
+     if (loading || saving || pending) return;
+@@ -221,8 +296,11 @@ export default function PlanDraftPanel({ accessToken, ownerId, onUnauthorized }:
+       <div className="mt-6 space-y-3">
+         <h3 className="text-sm font-semibold">已保存的计划</h3>
+         {listError && <p role="alert" className="text-xs text-rose-300">{listError}</p>}
++        {taskError && <p role="alert" className="text-xs text-rose-300">{taskError}</p>}
+         {!listError && savedPlans.length === 0 && <p className="text-xs text-slate-400">还没有确认保存的计划。</p>}
+-        {savedPlans.map(plan => <SavedPlanCard key={plan.id} plan={plan} />)}
++        {savedPlans.map(plan => <SavedPlanCard key={plan.id} plan={plan}
++          busyTask={busyTask} busyAdvice={busyAdvice === plan.id} advice={adviceByPlan[plan.id]}
++          onStatusChange={changeTaskStatus} onAskToday={askToday} />)}
+       </div>
+     </>}
+   </section>;
+diff --git a/src/lib/api.ts b/src/lib/api.ts
+index c5dc146..17aed23 100644
+--- a/src/lib/api.ts
++++ b/src/lib/api.ts
+@@ -505,10 +505,21 @@ export type SavedPlan = {
+   confirmationId: string; id: string; title: string; summary: string;
+   expectedWeeks: number; status: string;
+   topics: { id: string; title: string; tasks: {
+-    id: string; title: string; deliverable: string; doneCriteria: string; status: string;
++    id: string; title: string; deliverable: string; doneCriteria: string; status: TaskStatus;
+   }[] }[];
+ };
+ 
++export type TaskStatus = 'todo' | 'in_progress' | 'done';
++
++export type TodaySuggestion = {
++  taskId: string; topicTitle: string; title: string; status: TaskStatus;
++  deliverable: string | null; doneCriteria: string | null;
++};
++
++export type TodayAdvice = {
++  counts: Record<TaskStatus, number>; suggestion: TodaySuggestion | null; reason: string;
++};
++
+ function parseSavedPlan(value: unknown): SavedPlan {
+   if (!isRecord(value) || !isUuid(value.confirmation_id) || !isUuid(value.id) ||
+       typeof value.title !== 'string' || typeof value.summary !== 'string' ||
+@@ -517,7 +528,8 @@ function parseSavedPlan(value: unknown): SavedPlan {
+       !value.topics.every(topic => isRecord(topic) && isUuid(topic.id) && typeof topic.title === 'string' &&
+         Array.isArray(topic.tasks) && topic.tasks.every(task => isRecord(task) && isUuid(task.id) &&
+           typeof task.title === 'string' && typeof task.deliverable === 'string' &&
+-          typeof task.done_criteria === 'string' && typeof task.status === 'string'))) {
++          typeof task.done_criteria === 'string' &&
++          ['todo', 'in_progress', 'done'].includes(String(task.status))))) {
+     throw new ChatApiError('已保存计划响应格式无效。', 'protocol');
+   }
+   return {
+@@ -528,7 +540,7 @@ function parseSavedPlan(value: unknown): SavedPlan {
+       tasks: (topic.tasks as Record<string, unknown>[]).map(task => ({
+         id: task.id as string, title: task.title as string,
+         deliverable: task.deliverable as string, doneCriteria: task.done_criteria as string,
+-        status: task.status as string,
++        status: task.status as TaskStatus,
+       })),
+     })),
+   };
+@@ -570,3 +582,40 @@ export async function listSavedPlans(accessToken: string, signal?: AbortSignal):
+     throw new ChatApiError('已保存计划列表格式无效。', 'protocol');
+   return payload.data.items.map(parseSavedPlan);
+ }
++
++export async function updateSavedTaskStatus(accessToken: string, taskId: string,
++                                            status: TaskStatus, expectedStatus: TaskStatus): Promise<void> {
++  if (!isUuid(taskId)) throw new ChatApiError('任务标识无效。', 'protocol');
++  await responseJson(await apiFetch(`/api/tasks/${taskId}/status`, {
++    method: 'PATCH', headers: headers(accessToken),
++    body: JSON.stringify({ status, expected_status: expectedStatus }),
++  }));
++}
++
++export async function getTodayAdvice(accessToken: string, pathId: string): Promise<TodayAdvice> {
++  if (!isUuid(pathId)) throw new ChatApiError('计划标识无效。', 'protocol');
++  const payload = await responseJson(await apiFetch(`/api/paths/${pathId}/today`, {
++    headers: headers(accessToken),
++  }));
++  const data = isRecord(payload) && isRecord(payload.data) ? payload.data : null;
++  const counts = data && isRecord(data.counts) ? data.counts : null;
++  const suggestion = data?.suggestion;
++  if (!data || typeof data.reason !== 'string' || !counts ||
++      !['todo', 'in_progress', 'done'].every(key => typeof counts[key] === 'number' &&
++        Number.isSafeInteger(counts[key]) && counts[key] >= 0) ||
++      (suggestion !== null && (!isRecord(suggestion) || !isUuid(suggestion.task_id) ||
++        typeof suggestion.topic_title !== 'string' || typeof suggestion.title !== 'string' ||
++        !['todo', 'in_progress'].includes(String(suggestion.status)) ||
++        (suggestion.deliverable !== null && typeof suggestion.deliverable !== 'string') ||
++        (suggestion.done_criteria !== null && typeof suggestion.done_criteria !== 'string'))))
++    throw new ChatApiError('今日任务响应格式无效。', 'protocol');
++  return { reason: data.reason, counts: counts as Record<TaskStatus, number>,
++    suggestion: suggestion === null ? null : {
++      taskId: (suggestion as Record<string, unknown>).task_id as string,
++      topicTitle: (suggestion as Record<string, unknown>).topic_title as string,
++      title: (suggestion as Record<string, unknown>).title as string,
++      status: (suggestion as Record<string, unknown>).status as TaskStatus,
++      deliverable: (suggestion as Record<string, unknown>).deliverable as string | null,
++      doneCriteria: (suggestion as Record<string, unknown>).done_criteria as string | null,
++    } };
++}
+diff --git a/tests/api.test.ts b/tests/api.test.ts
+index 33f9823..c3d017c 100644
+--- a/tests/api.test.ts
++++ b/tests/api.test.ts
+@@ -1,6 +1,6 @@
+ import assert from 'node:assert/strict';
+ import { afterEach, test } from 'node:test';
+-import { ChatApiError, confirmPlanDraft, createChatSession, getPlanDraftConfirmation, listSavedPlans, streamChat } from '../src/lib/api.ts';
++import { ChatApiError, confirmPlanDraft, createChatSession, getPlanDraftConfirmation, getTodayAdvice, listSavedPlans, streamChat, updateSavedTaskStatus } from '../src/lib/api.ts';
+ 
+ const originalFetch = globalThis.fetch;
+ afterEach(() => { globalThis.fetch = originalFetch; });
+@@ -66,6 +66,30 @@ test('rejects a confirmation response with the wrong identity', async () => {
+   }), (error: unknown) => error instanceof ChatApiError && error.source === 'protocol');
+ });
+ 
++test('updates a task with its observed state and reads grounded advice', async () => {
++  globalThis.fetch = async (url, init) => {
++    assert.equal(url, '/api/api/tasks/' + rid + '/status');
++    assert.equal(init?.method, 'PATCH');
++    assert.deepEqual(JSON.parse(String(init?.body)), {
++      status: 'in_progress', expected_status: 'todo',
++    });
++    return Response.json({ code: 0, data: { id: rid, status: 'in_progress' } });
++  };
++  await updateSavedTaskStatus('test-only-token', rid, 'in_progress', 'todo');
++  globalThis.fetch = async url => {
++    assert.equal(url, '/api/api/paths/' + sid + '/today');
++    return Response.json({ data: { path_id: sid,
++      counts: { todo: 0, in_progress: 1, done: 0 },
++      suggestion: { task_id: rid, topic_title: '接口基础', title: '编写接口',
++        status: 'in_progress', deliverable: '可运行 API', done_criteria: '返回 200' },
++      reason: '这项任务已标记为进行中，建议继续处理。',
++    } });
++  };
++  const advice = await getTodayAdvice('test-only-token', sid);
++  assert.equal(advice.suggestion?.taskId, rid);
++  assert.equal(advice.counts.in_progress, 1);
++});
++
+ test('preserves HTTP status even if FastAPI supplies detail', async () => {
+   globalThis.fetch = async () => Response.json({ detail: 'expired' }, { status: 401 });
+   await assert.rejects(createChatSession('test'), (e: unknown) => e instanceof ChatApiError && e.status === 401 && e.source === 'http');
+diff --git a/tests/mock-api.mjs b/tests/mock-api.mjs
+index cd28875..5e625ee 100644
+--- a/tests/mock-api.mjs
++++ b/tests/mock-api.mjs
+@@ -53,6 +53,35 @@ http.createServer(async (req, res) => {
+     const items = [...confirmedPlans.values()].filter(item => item.owner === user.id).map(item => item.plan);
+     return json(res, 200, { code: 0, data: { items }, message: 'ok' });
+   }
++  const taskMatch = path.match(/^\/api\/tasks\/([0-9a-f-]+)\/status$/);
++  if (req.method === 'PATCH' && taskMatch) {
++    const item = [...confirmedPlans.values()].find(record => record.owner === user.id &&
++      record.plan.topics.some(topic => topic.tasks.some(task => task.id === taskMatch[1])));
++    const task = item?.plan.topics.flatMap(topic => topic.tasks).find(task => task.id === taskMatch[1]);
++    if (!task) return json(res, 404, { detail: '任务不存在' });
++    if (task.status !== body.expected_status) return json(res, 409, { detail: '任务状态已变化' });
++    const allowed = { todo: ['in_progress'], in_progress: ['done', 'todo'], done: ['in_progress'] };
++    if (!allowed[task.status].includes(body.status)) return json(res, 400, { detail: '非法状态转换' });
++    task.status = body.status;
++    return json(res, 200, { code: 0, data: task, message: 'ok' });
++  }
++  const todayMatch = path.match(/^\/api\/paths\/([0-9a-f-]+)\/today$/);
++  if (req.method === 'GET' && todayMatch) {
++    const item = [...confirmedPlans.values()].find(record => record.owner === user.id && record.plan.id === todayMatch[1]);
++    if (!item) return json(res, 404, { detail: '计划不存在' });
++    const rows = item.plan.topics.flatMap(topic => topic.tasks.map(task => ({ task, topic })));
++    const selected = rows.find(row => row.task.status === 'in_progress') || rows.find(row => row.task.status === 'todo');
++    const counts = Object.fromEntries(['todo', 'in_progress', 'done'].map(status =>
++      [status, rows.filter(row => row.task.status === status).length]));
++    return json(res, 200, { code: 0, data: {
++      path_id: item.plan.id, counts,
++      suggestion: selected ? { task_id: selected.task.id, topic_id: selected.topic.id,
++        topic_title: selected.topic.title, title: selected.task.title, status: selected.task.status,
++        deliverable: selected.task.deliverable, done_criteria: selected.task.done_criteria } : null,
++      reason: selected ? (selected.task.status === 'in_progress' ? '这项任务已标记为进行中，建议继续处理。'
++        : '按计划顺序，建议从这项待办任务开始。') : '当前计划没有未完成任务；请核对实际完成情况。',
++    }, message: 'ok' });
++  }
+   const confirmationMatch = path.match(/^\/api\/plan-drafts\/confirmations\/([0-9a-f-]+)$/);
+   if (req.method === 'GET' && confirmationMatch) {
+     const item = confirmedPlans.get(user.id + ':' + confirmationMatch[1]);
