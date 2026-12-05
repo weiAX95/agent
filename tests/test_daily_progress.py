@@ -19,7 +19,7 @@ from api.db import get_db
 from api.models import LearningPath, Task, Topic
 from api.routers.plan_confirmations import router as plans_router
 from api.routers.tasks import router as tasks_router
-from src.agent.task_tool import read_today_tasks
+from src.agent.task_tool import ChatAgentContext, read_today_tasks
 
 
 class DailyProgressTests(unittest.IsolatedAsyncioTestCase):
@@ -135,13 +135,15 @@ class DailyProgressTests(unittest.IsolatedAsyncioTestCase):
             AIMessage(content="", tool_calls=[{"name": "read_today_tasks", "args": {}, "id": "call-t5"}]),
             AIMessage(content="根据保存的任务继续处理。"),
         ])
-        agent = create_agent(model=model, tools=[read_today_tasks])
-        with patch("src.agent.task_tool.AsyncSessionLocal", self.sessions), warnings.catch_warnings():
-            warnings.filterwarnings("ignore", message="Pydantic serializer warnings")
+        agent = create_agent(model=model, tools=[read_today_tasks],
+                             context_schema=ChatAgentContext)
+        with patch("src.agent.task_tool.AsyncSessionLocal", self.sessions), warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
             result = await agent.ainvoke(
                 {"messages": [{"role": "user", "content": "今天继续什么"}]},
                 context={"user_id": self.owner, "system_prompt": "测试"},
             )
+        self.assertFalse(any("Pydantic serializer warnings" in str(item.message) for item in caught))
         tool_messages = [message for message in result["messages"] if message.type == "tool"]
         self.assertEqual(len(tool_messages), 1)
         self.assertEqual(json.loads(tool_messages[0].content)["data"]["suggestion"]["task_id"],

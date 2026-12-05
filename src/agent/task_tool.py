@@ -2,6 +2,7 @@
 
 import json
 import uuid
+from typing import TypedDict
 
 from langchain.tools import ToolRuntime
 from langchain_core.tools import tool
@@ -12,8 +13,13 @@ from api.models import LearningPath
 from api.task_progress import describe_next_task
 
 
+class ChatAgentContext(TypedDict):
+    system_prompt: str
+    user_id: str
+
+
 @tool
-async def read_today_tasks(path_id: str | None = None, *, runtime: ToolRuntime) -> str:
+async def read_today_tasks(path_id: str | None = None, *, runtime: ToolRuntime[ChatAgentContext]) -> str:
     """读取已保存计划的实际任务状态并建议下一项。多计划时先列计划供用户选择；不要推测完成情况。"""
     context = runtime.context
     user_id = context.get("user_id") if isinstance(context, dict) else None
