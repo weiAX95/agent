@@ -83,6 +83,7 @@ async def lifespan(app: FastAPI):
                             "gateway_budget_accounts", "gateway_budget_reservations",
                             "gateway_budget_adjustments",
                             "plan_draft_confirmations",
+                            "task_progress_entries",
                         }],
             )
             if (await conn.scalar(text("SELECT to_regclass('public.agent_runs')")) is None
@@ -140,6 +141,13 @@ async def lifespan(app: FastAPI):
                 "AND column_name = 'order_index')"
             )):
                 raise RuntimeError("请先执行 migrations/20261204_plan_draft_confirmations.sql")
+            if not await conn.scalar(text(
+                "SELECT to_regclass('public.task_progress_entries') IS NOT NULL "
+                "AND EXISTS (SELECT 1 FROM pg_constraint WHERE "
+                "conrelid = to_regclass('public.task_progress_entries') "
+                "AND conname = 'ck_task_progress_entries_kind')"
+            )):
+                raise RuntimeError("请先执行 migrations/20261205_task_progress_entries.sql")
             await conn.execute(text(
                 "ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS "
                 "model_profile VARCHAR(32) NOT NULL DEFAULT 'default'"

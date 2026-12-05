@@ -1,14 +1,16 @@
 import uuid
 from datetime import UTC, datetime
+from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.auth import get_current_user
 from api.db import get_db
-from api.models import LearningPath, Task, Topic
+from api.models import LearningPath, Task, TaskProgressEntry, Topic
 from api.task_progress import describe_next_task
 
 router = APIRouter(prefix="/api", tags=["tasks"])
@@ -24,6 +26,26 @@ class CreateTaskRequest(BaseModel):
 class UpdateStatusRequest(BaseModel):
     status: str  # todo | in_progress | done
     expected_status: str | None = None
+
+
+class RecordTaskProgressRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    record_id: uuid.UUID
+    kind: Literal["progress", "result"]
+    summary: str = Field(min_length=1, max_length=2000)
+
+
+def _progress_payload(entry: TaskProgressEntry) -> dict:
+    return {"id": str(entry.id), "task_id": str(entry.task_id),
+            "kind": entry.kind, "summary": entry.summary,
+            "created_at": entry.created_at.isoformat()}
+
+
+def _same_progress(entry: TaskProgressEntry, user_id: str, task_id: uuid.UUID,
+                   request: RecordTaskProgressRequest) -> bool:
+    return (entry.owner_id == user_id and entry.task_id == task_id
+            and entry.kind == request.kind and entry.summary == request.summary)
 
 
 async def _verify_task_ownership(
@@ -43,6 +65,60 @@ async def _verify_task_ownership(
     if path.owner_id != user_id:
         raise HTTPException(status_code=403, detail="无权访问此任务")
     return task
+
+
+@router.post("/tasks/{task_id}/records")
+async def record_task_progress(
+    task_id: uuid.UUID,
+    request: RecordTaskProgressRequest,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    user_id = current_user["user_id"]
+    await _verify_task_ownership(task_id, user_id, db)
+    existing = await db.get(TaskProgressEntry, request.record_id)
+    if existing is not None:
+        if not _same_progress(existing, user_id, task_id, request):
+            raise HTTPException(409, "记录标识已用于其他内容")
+        return {"code": 0, "data": {"record": _progress_payload(existing),
+                                    "replayed": True}, "message": "ok"}
+    entry = TaskProgressEntry(id=request.record_id, task_id=task_id,
+                              owner_id=user_id, kind=request.kind,
+                              summary=request.summary, created_at=datetime.now(UTC))
+    db.add(entry)
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        existing = await db.get(TaskProgressEntry, request.record_id)
+        if existing is None or not _same_progress(existing, user_id, task_id, request):
+            raise HTTPException(409, "记录标识已用于其他内容") from exc
+        return {"code": 0, "data": {"record": _progress_payload(existing),
+                                    "replayed": True}, "message": "ok"}
+    await db.refresh(entry)
+    response.status_code = 201
+    return {"code": 0, "data": {"record": _progress_payload(entry),
+                                "replayed": False}, "message": "ok"}
+
+
+@router.get("/tasks/{task_id}/records")
+async def list_task_progress(
+    task_id: uuid.UUID,
+    limit: int = Query(default=50, ge=1, le=100),
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    await _verify_task_ownership(task_id, current_user["user_id"], db)
+    rows = (await db.scalars(
+        select(TaskProgressEntry)
+        .where(TaskProgressEntry.task_id == task_id,
+               TaskProgressEntry.owner_id == current_user["user_id"])
+        .order_by(TaskProgressEntry.created_at.desc(), TaskProgressEntry.id.desc())
+        .limit(limit)
+    )).all()
+    return {"code": 0, "data": {"items": [_progress_payload(row) for row in rows]},
+            "message": "ok"}
 
 
 @router.get("/topics/{topic_id}/tasks")
