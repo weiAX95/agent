@@ -9,14 +9,15 @@ from unittest.mock import patch
 
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import event, func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from api.auth import get_current_user
 from api.db import get_db
-from api.models import LearningPath, Task, TaskProgressEntry, Topic
+from api.models import LearningPath, PlanReviewConfirmation, Task, TaskProgressEntry, Topic
 from api.routers.plan_reviews import router
 from api.routers.tasks import router as task_router
-from api.review_drafts import ReviewProposal
+from api.review_drafts import ReviewProposal, context_digest
 from src.agent.task_tool import read_plan_review
 
 
@@ -26,21 +27,27 @@ class PlanReviewContextTests(unittest.IsolatedAsyncioTestCase):
         self.other = str(uuid.uuid4())
         self.path_id = uuid.uuid4()
         self.first_id = uuid.uuid4()
+        self.second_id = uuid.uuid4()
+        self.topic_id = uuid.uuid4()
         self.engine = create_async_engine("sqlite+aiosqlite:///:memory:")
         async with self.engine.begin() as conn:
+            await conn.exec_driver_sql("PRAGMA foreign_keys=ON")
+            await conn.exec_driver_sql("CREATE TABLE users (id CHAR(32) PRIMARY KEY)")
+            await conn.exec_driver_sql("INSERT INTO users (id) VALUES (?), (?)",
+                                       (uuid.UUID(self.owner).hex, uuid.UUID(self.other).hex))
             for table in (LearningPath.__table__, Topic.__table__, Task.__table__,
-                          TaskProgressEntry.__table__):
+                          TaskProgressEntry.__table__, PlanReviewConfirmation.__table__):
                 await conn.run_sync(table.create)
         self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
         async with self.sessions() as db:
             path = LearningPath(id=self.path_id, owner_id=self.owner,
                                 title="学习 FastAPI", expected_weeks=4)
-            topic = Topic(id=uuid.uuid4(), title="接口", order_index=0)
+            topic = Topic(id=self.topic_id, title="接口", order_index=0)
             topic.tasks.extend([
                 Task(id=self.first_id, title="实现接口", status="done", order_index=0,
                      completed_at=datetime(2026, 12, 5, tzinfo=UTC),
                      deliverable="接口文件"),
-                Task(id=uuid.uuid4(), title="编写测试", status="todo", order_index=1),
+                Task(id=self.second_id, title="编写测试", status="todo", order_index=1),
             ])
             path.topics.append(topic)
             db.add(path)
@@ -63,6 +70,26 @@ class PlanReviewContextTests(unittest.IsolatedAsyncioTestCase):
         async with AsyncClient(transport=ASGITransport(app=self.app),
                                base_url="http://test") as client:
             return await client.get(f"/api/paths/{path_id or self.path_id}/review-context")
+
+    async def confirm(self, body):
+        async with AsyncClient(transport=ASGITransport(app=self.app),
+                               base_url="http://test") as client:
+            return await client.post(
+                f"/api/paths/{self.path_id}/review-drafts/confirm", json=body,
+            )
+
+    async def confirmation_body(self):
+        context = (await self.get()).json()["data"]
+        return {"confirmation_id": str(uuid.uuid4()), "draft": {
+            "path_id": str(self.path_id), "base_digest": context_digest(context),
+            "feedback": "请将接口验收增加自动化测试。",
+            "summary": "根据进展记录，补充现有任务的验收内容。",
+            "changes": [{
+                "task_id": str(self.first_id), "field": "title",
+                "before": "实现接口", "after": "实现并测试接口",
+                "reason": "用户希望测试也属于接口任务的验收范围。",
+            }],
+        }}
 
     async def test_snapshot_reports_saved_progress_without_inventing_results(self):
         response = await self.get()
@@ -232,6 +259,88 @@ class PlanReviewContextTests(unittest.IsolatedAsyncioTestCase):
                 )
             self.assertEqual(forbidden.status_code, 403)
             model.assert_not_called()
+
+    async def test_confirmation_is_atomic_replayable_and_queryable(self):
+        body = await self.confirmation_body()
+        first = await self.confirm(body)
+        async with self.sessions() as db:
+            later = await db.get(Task, self.second_id)
+            later.title = "后续单独编辑"
+            await db.commit()
+        replay = await self.confirm(body)
+        changed = {**body, "draft": {**body["draft"], "summary": "另一份修改后的任务调整总结。"}}
+        conflict = await self.confirm(changed)
+        stale = await self.confirm({**body, "confirmation_id": str(uuid.uuid4())})
+        self.assertEqual((first.status_code, replay.status_code,
+                          conflict.status_code, stale.status_code), (201, 200, 409, 409))
+        saved = first.json()["data"]["review"]
+        self.assertFalse(first.json()["data"]["replayed"])
+        self.assertTrue(replay.json()["data"]["replayed"])
+        self.assertEqual(replay.json()["data"]["review"], saved)
+        self.assertEqual(saved["plan"]["topics"][0]["tasks"][0]["title"], "实现并测试接口")
+        self.assertEqual(saved["plan"]["topics"][0]["tasks"][1]["title"], "编写测试")
+        async with AsyncClient(transport=ASGITransport(app=self.app),
+                               base_url="http://test") as client:
+            lookup = await client.get(
+                f"/api/paths/{self.path_id}/review-drafts/confirmations/{body['confirmation_id']}",
+            )
+        self.assertEqual(lookup.json()["data"]["review"], saved)
+        async with self.sessions() as db:
+            self.assertEqual(await db.scalar(select(func.count()).select_from(PlanReviewConfirmation)), 1)
+
+    async def test_stale_or_other_users_draft_cannot_modify_plan(self):
+        body = await self.confirmation_body()
+        async with self.sessions() as db:
+            task = await db.get(Task, self.first_id)
+            task.status = "in_progress"
+            await db.commit()
+        stale = await self.confirm(body)
+        self.assertEqual(stale.status_code, 409)
+        async with self.sessions() as db:
+            self.assertEqual((await db.get(Task, self.first_id)).title, "实现接口")
+            self.assertEqual(await db.scalar(select(func.count()).select_from(PlanReviewConfirmation)), 0)
+        self.app.dependency_overrides[get_current_user] = lambda: {"user_id": self.other}
+        denied = await self.confirm(body)
+        self.assertEqual(denied.status_code, 403)
+        async with AsyncClient(transport=ASGITransport(app=self.app),
+                               base_url="http://test") as client:
+            hidden = await client.get(
+                f"/api/paths/{self.path_id}/review-drafts/confirmations/{body['confirmation_id']}",
+            )
+        self.assertEqual(hidden.status_code, 404)
+
+    async def test_new_task_invalidates_review_baseline(self):
+        body = await self.confirmation_body()
+        async with AsyncClient(transport=ASGITransport(app=self.app),
+                               base_url="http://test") as client:
+            created = await client.post("/api/tasks", json={
+                "topic_id": str(self.topic_id), "title": "补充文档",
+            })
+        self.assertEqual(created.status_code, 200)
+        self.assertEqual((await self.confirm(body)).status_code, 409)
+
+    async def test_failed_second_write_rolls_back_first_change_and_receipt(self):
+        body = await self.confirmation_body()
+        body["draft"]["changes"].append({
+            "task_id": str(self.second_id), "field": "title",
+            "before": "编写测试", "after": "编写集成测试",
+            "reason": "用户需要验证接口的真实请求流程。",
+        })
+
+        def fail_second(_mapper, _connection, target):
+            if target.id == self.second_id:
+                raise RuntimeError("simulated second write failure")
+
+        event.listen(Task, "before_update", fail_second)
+        try:
+            failed = await self.confirm(body)
+        finally:
+            event.remove(Task, "before_update", fail_second)
+        self.assertEqual(failed.status_code, 503)
+        async with self.sessions() as db:
+            self.assertEqual((await db.get(Task, self.first_id)).title, "实现接口")
+            self.assertEqual((await db.get(Task, self.second_id)).title, "编写测试")
+            self.assertEqual(await db.scalar(select(func.count()).select_from(PlanReviewConfirmation)), 0)
 
 
 if __name__ == "__main__":

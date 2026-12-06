@@ -511,5 +511,24 @@ class PlanDraftConfirmation(Base):
     path_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("learning_paths.id", ondelete="RESTRICT"), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
+
+class PlanReviewConfirmation(Base):
+    """调整确认的永久回执；重试始终返回首次保存的结果。"""
+
+    __tablename__ = "plan_review_confirmations"
+    __table_args__ = (
+        UniqueConstraint("owner_id", "confirmation_id", name="uq_plan_review_confirmations_owner_request"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=gen_uuid)
+    owner_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
+    confirmation_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    path_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("learning_paths.id", ondelete="RESTRICT"), nullable=False, index=True)
+    draft_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    result_snapshot: Mapped[dict] = mapped_column(
+        JSON().with_variant(JSONB, "postgresql"), nullable=False,
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
 # Register additive knowledge tables with the application's shared metadata.
 from api.knowledge_models import KnowledgeAuditEvent, KnowledgeChunkRecord, KnowledgeIndexJob

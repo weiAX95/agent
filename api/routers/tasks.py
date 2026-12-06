@@ -77,6 +77,7 @@ async def record_task_progress(
 ):
     user_id = current_user["user_id"]
     await _verify_task_ownership(task_id, user_id, db)
+    await db.scalar(select(Task.id).where(Task.id == task_id).with_for_update())
     existing = await db.get(TaskProgressEntry, request.record_id)
     if existing is not None:
         if not _same_progress(existing, user_id, task_id, request):
@@ -157,6 +158,15 @@ async def create_task(
         raise HTTPException(status_code=404, detail="主题所属路径不存在")
     if path.owner_id != current_user["user_id"]:
         raise HTTPException(status_code=403, detail="无权在此主题下创建任务")
+
+    # 与计划调整确认共用路径锁，避免核对基线时并发插入新任务。
+    locked_path = await db.scalar(select(LearningPath.id).where(
+        LearningPath.id == path.id,
+        LearningPath.deleted_at.is_(None),
+        LearningPath.owner_id == current_user["user_id"],
+    ).with_for_update())
+    if locked_path is None:
+        raise HTTPException(status_code=409, detail="计划已变化，请刷新后重试")
 
     task = Task(**req.model_dump())
     db.add(task)
