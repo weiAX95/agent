@@ -349,6 +349,7 @@ class LifespanTests(unittest.IsolatedAsyncioTestCase):
                       missing_budget_schema=False, missing_nonchat_schema=False,
                       missing_plan_confirmation_schema=False,
                       missing_task_progress_schema=False,
+                      missing_plan_review_schema=False,
                       gateway_enabled=False):
         from src.agent.checkpoint import CHECKPOINT_SETUP_LOCK_ID
 
@@ -375,6 +376,8 @@ class LifespanTests(unittest.IsolatedAsyncioTestCase):
                 if missing_plan_confirmation_schema and "plan_draft_confirmations" in statement:
                     return False
                 if missing_task_progress_schema and "task_progress_entries" in statement:
+                    return False
+                if missing_plan_review_schema and "plan_review_confirmations" in statement:
                     return False
                 return None if missing_run_schema else "agent_runs"
 
@@ -525,6 +528,16 @@ class LifespanTests(unittest.IsolatedAsyncioTestCase):
             missing_task_progress_schema=True,
         )
         with self.assertRaisesRegex(RuntimeError, "20261205_task_progress_entries.sql"):
+            async with manager:
+                pass
+        self.assertNotIn("pool_create", events)
+        self.assertEqual(events[-1], "engine_dispose")
+
+    async def test_missing_plan_review_migration_prevents_startup(self):
+        manager, _app, events, *_ = self.build_fixture(
+            missing_plan_review_schema=True,
+        )
+        with self.assertRaisesRegex(RuntimeError, "20261206_plan_review_confirmations.sql"):
             async with manager:
                 pass
         self.assertNotIn("pool_create", events)
