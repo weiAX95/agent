@@ -16,6 +16,7 @@ from api.db import get_db
 from api.models import LearningPath, Task, TaskProgressEntry, Topic
 from api.routers.plan_reviews import router
 from api.routers.tasks import router as task_router
+from api.review_drafts import ReviewProposal
 from src.agent.task_tool import read_plan_review
 
 
@@ -157,6 +158,80 @@ class PlanReviewContextTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(multiple["status"], "needs_selection")
         self.assertEqual(len(multiple["plans"]), 2)
         self.assertEqual((await call(self.owner, str(self.path_id)))["status"], "ok")
+
+    async def test_review_draft_previews_validated_changes_without_writing_plan(self):
+        proposal = ReviewProposal.model_validate({
+            "summary": "根据用户反馈，补充现有任务的验收范围。",
+            "changes": [{
+                "task_id": str(self.first_id), "field": "title",
+                "before": "实现接口", "after": "实现并测试接口",
+                "reason": "用户希望同时覆盖测试与接口实现。",
+            }],
+        })
+
+        async def metered(_db, _owner, input_data, generator, *_args):
+            return generator(input_data), uuid.uuid4()
+
+        with patch("api.routers.plan_reviews.generate_metered_plan_draft", metered), \
+             patch("api.routers.plan_reviews.generate_review_proposal", return_value=proposal):
+            async with AsyncClient(transport=ASGITransport(app=self.app),
+                                   base_url="http://test") as client:
+                response = await client.post(
+                    f"/api/paths/{self.path_id}/review-drafts",
+                    json={"feedback": "请把接口任务的测试也加入验收范围。"},
+                )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["data"]["status"], "draft")
+        draft = response.json()["data"]["draft"]
+        self.assertEqual(draft["changes"][0]["after"], "实现并测试接口")
+        self.assertEqual(len(draft["base_digest"]), 64)
+        async with self.sessions() as db:
+            self.assertEqual((await db.get(Task, self.first_id)).title, "实现接口")
+
+        stale = proposal.model_copy(deep=True)
+        stale.changes[0].before = "不存在的原值"
+        with patch("api.routers.plan_reviews.generate_metered_plan_draft", metered), \
+             patch("api.routers.plan_reviews.generate_review_proposal", return_value=stale):
+            async with AsyncClient(transport=ASGITransport(app=self.app),
+                                   base_url="http://test") as client:
+                rejected = await client.post(
+                    f"/api/paths/{self.path_id}/review-drafts",
+                    json={"feedback": "请把接口任务的测试也加入验收范围。"},
+                )
+        self.assertEqual(rejected.status_code, 502)
+
+    async def test_review_draft_asks_for_details_when_no_change_is_supported(self):
+        proposal = ReviewProposal(summary="目前缺少延期原因，请说明新的可投入时间。", changes=[])
+
+        async def metered(_db, _owner, input_data, generator, *_args):
+            return generator(input_data), uuid.uuid4()
+
+        with patch("api.routers.plan_reviews.generate_metered_plan_draft", metered), \
+             patch("api.routers.plan_reviews.generate_review_proposal", return_value=proposal):
+            async with AsyncClient(transport=ASGITransport(app=self.app),
+                                   base_url="http://test") as client:
+                response = await client.post(
+                    f"/api/paths/{self.path_id}/review-drafts",
+                    json={"feedback": "最近进度变慢，需要调整一下。"},
+                )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["data"]["status"], "needs_clarification")
+        self.assertNotIn("draft", response.json()["data"])
+
+    async def test_review_draft_requires_feedback_and_owner_before_model(self):
+        async with AsyncClient(transport=ASGITransport(app=self.app),
+                               base_url="http://test") as client:
+            self.assertEqual((await client.post(
+                f"/api/paths/{self.path_id}/review-drafts", json={"feedback": "短"},
+            )).status_code, 422)
+            self.app.dependency_overrides[get_current_user] = lambda: {"user_id": self.other}
+            with patch("api.routers.plan_reviews.generate_review_proposal") as model:
+                forbidden = await client.post(
+                    f"/api/paths/{self.path_id}/review-drafts",
+                    json={"feedback": "请调整这一项任务的验收范围。"},
+                )
+            self.assertEqual(forbidden.status_code, 403)
+            model.assert_not_called()
 
 
 if __name__ == "__main__":

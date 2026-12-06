@@ -4,12 +4,12 @@ import asyncio
 import logging
 import uuid
 from collections.abc import Callable
+from typing import TypeVar
 
 import anyio
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
-from api.plan_drafts import PlanDraft, PlanDraftRequest
 from api.run_admission import RunAdmission
 from api.run_storage import new_plan_draft_run, transition_run
 from src.agent.physical_transport import MeteredRun, active_metered_run
@@ -17,6 +17,8 @@ from src.agent.run_policy import RunLimits, RunStatus
 
 logger = logging.getLogger(__name__)
 PLAN_DRAFT_TIMEOUT_SECONDS = 1200
+DraftInput = TypeVar("DraftInput")
+DraftOutput = TypeVar("DraftOutput")
 
 
 class PlanDraftRunStateError(RuntimeError):
@@ -26,12 +28,12 @@ class PlanDraftRunStateError(RuntimeError):
 async def generate_metered_plan_draft(
     db: AsyncSession,
     owner_id: uuid.UUID,
-    request: PlanDraftRequest,
-    generator: Callable[[PlanDraftRequest], PlanDraft],
+    request: DraftInput,
+    generator: Callable[[DraftInput], DraftOutput],
     admission: RunAdmission | None = None,
     trace_id: str | None = None,
-) -> tuple[PlanDraft, uuid.UUID]:
-    """先持久化 Run 并申请预算，再把计量身份传到同步模型线程。"""
+) -> tuple[DraftOutput, uuid.UUID]:
+    """计划类草稿先持久化 Run 并申请预算，再把计量身份传到模型线程。"""
     limits = RunLimits(max_steps=1, timeout_seconds=PLAN_DRAFT_TIMEOUT_SECONDS)
     run = new_plan_draft_run(owner_id, uuid.uuid4(), limits)
     try:
