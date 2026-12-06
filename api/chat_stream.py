@@ -209,6 +209,10 @@ def persisted_chat_response(turn, agent, chat_stream, usage_payload,
                     raise ValueError("Unexpected chat terminal status")
                 # Cancellation converted to 'stopped' by the agent must still be persisted.
                 with anyio.CancelScope(shield=True):
+                    if status == "stopped":
+                        # Cancelling an in-flight partial write can invalidate the
+                        # request's transaction even after checkpoint cleanup succeeds.
+                        await turn.db.rollback()
                     answer_event = await turn.append_event(
                         "answer", "completed" if status == "done" else "stopped",
                         "回答已生成" if status == "done" else "回答已停止",
@@ -223,6 +227,9 @@ def persisted_chat_response(turn, agent, chat_stream, usage_payload,
                     await queue.put(("agent_step", memory_event))
                     await turn.finish("completed" if status == "done" else "stopped", answer or "",
                                       memory_status=memory_status)
+                    if status == "stopped":
+                        # rollback() expires the ORM instance used by terminal_event.
+                        await turn.db.refresh(turn.assistant)
                     # 先结算和清理，再发 SSE 终止事件；断线不能打断已确认终态的清理。
                     await finalize_admission()
                 await queue.put(("usage", usage_payload(usage)))
