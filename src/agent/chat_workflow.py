@@ -213,6 +213,7 @@ def build_chat_workflow(services: ChatServices):
                     {"sources": sources, "reason": status},
                 )
         research_call_ids: set[str] = set()
+        task_call_ids: dict[str, str] = {}
         progress_call_ids: set[str] = set()
         progress_updates = 0
         agent_config = dict(config)
@@ -270,6 +271,10 @@ def build_chat_workflow(services: ChatServices):
                         if state.get("on_activity"):
                             for call in getattr(messages[-1], "tool_calls", []):
                                 call_id = call.get("id")
+                                if (call.get("name") in {"read_today_tasks", "read_plan_review"}
+                                        and isinstance(call_id, str) and call_id not in task_call_ids):
+                                    task_call_ids[call_id] = call["name"]
+                                    await state["on_activity"](call["name"], "started")
                                 if (call.get("name") == "report_progress" and isinstance(call_id, str)
                                         and call_id not in progress_call_ids and progress_updates < 4):
                                     args = call.get("args")
@@ -306,6 +311,19 @@ def build_chat_workflow(services: ChatServices):
                     if state.get("on_activity"):
                         for tool_message in part["data"].get("tools", {}).get("messages", []):
                             tool_id = getattr(tool_message, "tool_call_id", None)
+                            if tool_id in task_call_ids:
+                                tool_name = task_call_ids.pop(tool_id)
+                                step, details = "failed", {}
+                                if getattr(tool_message, "status", "success") != "error":
+                                    try:
+                                        result = json.loads(tool_message.content)
+                                        if isinstance(result, dict):
+                                            details = result
+                                            if result.get("status") in {"ok", "no_plan", "needs_selection", "not_found"}:
+                                                step = "completed"
+                                    except (TypeError, ValueError):
+                                        pass
+                                await state["on_activity"](tool_name, step, details)
                             if tool_id in research_call_ids:
                                 research_call_ids.remove(tool_id)
                                 step = (

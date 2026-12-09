@@ -1,6 +1,7 @@
 """Offline behavior checks for the request-scoped chat business graph."""
 
 import asyncio
+import json
 import unittest
 import uuid
 from types import SimpleNamespace
@@ -358,6 +359,99 @@ class ChatStreamWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(activities, [("research", "started"), ("research", "completed")])
         self.assertEqual(tokens, ["结论"])
         self.assertEqual(result["answer"], "结论")
+
+    async def test_task_tool_updates_pair_results_by_call_id_without_streaming_raw_records(self):
+        private_summary = "仅供模型理解的私人成果摘要"
+        result_data = {
+            "status": "ok", "data": {"counts": {"todo": 1, "in_progress": 0, "done": 1},
+                                        "result_summary": private_summary},
+        }
+
+        class TaskAgent(FakeAgent):
+            async def astream(self, payload, **kwargs):
+                yield {"type": "updates", "data": {"model": {"messages": [AIMessage(
+                    content="", tool_calls=[
+                        {"id": "today-1", "name": "read_today_tasks", "args": {}},
+                        {"id": "review-2", "name": "read_plan_review", "args": {}},
+                    ],
+                )]}}}
+                # 未配对消息不应发事件；两项工具逆序返回也必须保留正确的工具名称。
+                yield {"type": "updates", "data": {"tools": {"messages": [
+                    ToolMessage(tool_call_id="unknown-call", content=json.dumps(result_data)),
+                    ToolMessage(tool_call_id="review-2", content=json.dumps(result_data)),
+                    ToolMessage(tool_call_id="today-1", content='{"status":"no_plan"}'),
+                ]}}}
+                yield {"type": "messages", "data": (
+                    AIMessageChunk(content="有一项已记录完成。"), {"langgraph_node": "model"},
+                )}
+                yield {"type": "updates", "data": {"model": {"messages": [
+                    AIMessage(content="有一项已记录完成。"),
+                ]}}}
+
+        activities, tokens = [], []
+
+        async def on_activity(agent, status, details=None):
+            activities.append((agent, status, details))
+
+        async def on_token(token):
+            tokens.append(token)
+
+        result = await build_chat_workflow(make_services([])).ainvoke({
+            "message": "请读取任务并复盘", "session_id": "s1", "user_id": "alice",
+            "agent": TaskAgent(), "on_token": on_token, "on_activity": on_activity,
+        })
+        self.assertEqual(activities, [
+            ("read_today_tasks", "started", None), ("read_plan_review", "started", None),
+            ("read_plan_review", "completed", result_data),
+            ("read_today_tasks", "completed", {"status": "no_plan"}),
+        ])
+        self.assertEqual(tokens, ["有一项已记录完成。"])
+        self.assertEqual(result["answer"], "有一项已记录完成。")
+        self.assertNotIn(private_summary, "".join(tokens))
+
+    async def test_task_tool_errors_and_non_result_outcomes_are_classified(self):
+        cases = [
+            ('{"status":"ok"}', "error", "failed"),
+            ("invalid JSON", "success", "failed"),
+            ('{"status":"unavailable"}', "success", "failed"),
+            ('{"status":"invalid_plan"}', "success", "failed"),
+            ('{"status":"no_plan"}', "success", "completed"),
+            ('{"status":"needs_selection","plans":[]}', "success", "completed"),
+            ('{"status":"not_found"}', "success", "completed"),
+        ]
+        for content, tool_status, expected_status in cases:
+            with self.subTest(content=content, tool_status=tool_status):
+                class OutcomeAgent(FakeAgent):
+                    async def astream(self, payload, **kwargs):
+                        yield {"type": "updates", "data": {"model": {"messages": [AIMessage(
+                            content="", tool_calls=[{
+                                "id": "review-1", "name": "read_plan_review", "args": {},
+                            }],
+                        )]}}}
+                        yield {"type": "updates", "data": {"tools": {"messages": [ToolMessage(
+                            tool_call_id="review-1", content=content, status=tool_status,
+                        )]}}}
+                        yield {"type": "updates", "data": {"model": {"messages": [
+                            AIMessage(content="当前不能给出指定计划的成果。"),
+                        ]}}}
+
+                activities = []
+
+                async def on_activity(agent, status, details=None):
+                    activities.append((agent, status, details))
+
+                async def on_token(_token):
+                    pass
+
+                await build_chat_workflow(make_services([])).ainvoke({
+                    "message": "请复盘", "session_id": "s1", "user_id": "alice",
+                    "agent": OutcomeAgent(), "on_token": on_token, "on_activity": on_activity,
+                })
+                self.assertEqual([(agent, status) for agent, status, _details in activities], [
+                    ("read_plan_review", "started"), ("read_plan_review", expected_status),
+                ])
+                if expected_status == "completed":
+                    self.assertEqual(activities[-1][2]["status"], json.loads(content)["status"])
 
     async def test_async_graph_emits_tokens_and_returns_complete_answer(self):
         events = []
