@@ -1,0 +1,585 @@
+diff --git a/src/components/PlanDraftPanel.tsx b/src/components/PlanDraftPanel.tsx
+index 73c648a..0c6e3ea 100644
+--- a/src/components/PlanDraftPanel.tsx
++++ b/src/components/PlanDraftPanel.tsx
+@@ -5,6 +5,7 @@ import {
+   type ConfirmPlanDraftRequest, type PlanDraft, type SavedPlan, type TaskStatus, type TodayAdvice,
+ } from '../lib/api';
+ import PlanEditor from './PlanEditor';
++import PlanReviewPanel from './PlanReviewPanel';
+
+ type Props = { accessToken: string; ownerId: string; onUnauthorized: () => void };
+
+@@ -51,10 +52,13 @@ const statusLabels: Record<TaskStatus, string> = {
+   todo: '待办', in_progress: '进行中', done: '已完成',
+ };
+
+-function SavedPlanCard({ plan, busyTask, busyAdvice, advice, onStatusChange, onAskToday }: {
++function SavedPlanCard({ plan, busyTask, busyAdvice, advice, onStatusChange, onAskToday,
++  accessToken, ownerId, onUnauthorized, onPlanChanged }: {
+   plan: SavedPlan; busyTask: string; busyAdvice: boolean; advice: TodayAdvice | undefined;
+   onStatusChange: (taskId: string, current: TaskStatus, next: TaskStatus) => void;
+   onAskToday: (planId: string) => void;
++  accessToken: string; ownerId: string; onUnauthorized: () => void;
++  onPlanChanged: () => Promise<void>;
+ }) {
+   const tasks = plan.topics.flatMap(topic => topic.tasks);
+   const done = tasks.filter(task => task.status === 'done').length;
+@@ -84,6 +88,9 @@ function SavedPlanCard({ plan, busyTask, busyAdvice, advice, onStatusChange, onA
+         </div>
+       </li>)}</ol>
+     </section>)}
++    <PlanReviewPanel accessToken={accessToken} ownerId={ownerId} planId={plan.id}
++      factsVersion={JSON.stringify(plan.topics)}
++      onUnauthorized={onUnauthorized} onPlanChanged={onPlanChanged} />
+   </details>;
+ }
+
+@@ -300,6 +307,8 @@ export default function PlanDraftPanel({ accessToken, ownerId, onUnauthorized }:
+         {!listError && savedPlans.length === 0 && <p className="text-xs text-slate-400">还没有确认保存的计划。</p>}
+         {savedPlans.map(plan => <SavedPlanCard key={plan.id} plan={plan}
+           busyTask={busyTask} busyAdvice={busyAdvice === plan.id} advice={adviceByPlan[plan.id]}
++          accessToken={accessToken} ownerId={ownerId} onUnauthorized={onUnauthorized}
++          onPlanChanged={async () => { setAdviceByPlan({}); await refreshSavedPlans(); }}
+           onStatusChange={changeTaskStatus} onAskToday={askToday} />)}
+       </div>
+     </>}
+diff --git a/src/components/PlanReviewPanel.tsx b/src/components/PlanReviewPanel.tsx
+new file mode 100644
+index 0000000..e356373
+--- /dev/null
++++ b/src/components/PlanReviewPanel.tsx
+@@ -0,0 +1,252 @@
++import { useEffect, useRef, useState, type FormEvent } from 'react';
++import {
++  ChatApiError, confirmReviewDraft, createReviewDraft, getReviewConfirmation,
++  getReviewContext, isUnauthorizedError, recordTaskProgress, restoreReviewRequest,
++  type ConfirmReviewRequest, type ReviewContext, type ReviewDraft,
++  type ReviewField,
++} from '../lib/api';
++
++type Props = {
++  accessToken: string; ownerId: string; planId: string;
++  factsVersion: string;
++  onUnauthorized: () => void; onPlanChanged: () => Promise<void>;
++};
++
++const fieldLabels: Record<ReviewField, string> = {
++  title: '任务标题', description: '说明', deliverable: '产出',
++  done_criteria: '完成标准', due_date: '截止日期',
++};
++
++function pendingKey(ownerId: string, planId: string) {
++  return `review-confirmation-pending:${ownerId}:${planId}`;
++}
++
++function readPending(ownerId: string, planId: string): ConfirmReviewRequest | null {
++  try {
++    const raw = sessionStorage.getItem(pendingKey(ownerId, planId));
++    if (!raw) return null;
++    const value: unknown = JSON.parse(raw);
++    return restoreReviewRequest(value, planId);
++  } catch { return null; }
++}
++
++function clearPending(ownerId: string, planId: string) {
++  try { sessionStorage.removeItem(pendingKey(ownerId, planId)); }
++  catch { /* The current tab still keeps its request state. */ }
++}
++
++export default function PlanReviewPanel({ accessToken, ownerId, planId,
++  factsVersion, onUnauthorized, onPlanChanged }: Props) {
++  const [open, setOpen] = useState(false);
++  const [context, setContext] = useState<ReviewContext | null>(null);
++  const [feedback, setFeedback] = useState('');
++  const [draft, setDraft] = useState<ReviewDraft | null>(null);
++  const [questions, setQuestions] = useState<string[]>([]);
++  const [pending, setPending] = useState<ConfirmReviewRequest | null>(() => readPending(ownerId, planId));
++  const [recordTaskId, setRecordTaskId] = useState('');
++  const [recordKind, setRecordKind] = useState<'progress' | 'result'>('progress');
++  const [recordSummary, setRecordSummary] = useState('');
++  const recordRequest = useRef<{ id: string; taskId: string; kind: 'progress' | 'result'; summary: string } | null>(null);
++  const [busy, setBusy] = useState('');
++  const [error, setError] = useState('');
++  const [notice, setNotice] = useState('');
++  const currentToken = useRef(accessToken);
++  const busyRef = useRef(false);
++  const observedVersion = useRef(factsVersion);
++
++  useEffect(() => {
++    currentToken.current = accessToken;
++    return () => { currentToken.current = ''; };
++  }, [accessToken]);
++
++  function refreshContext() {
++    void run('loading', async () => {
++      const value = await getReviewContext(accessToken, planId);
++      if (currentToken.current === accessToken) setContext(value);
++    });
++  }
++
++  useEffect(() => {
++    if (open && !busy && observedVersion.current !== factsVersion) {
++      observedVersion.current = factsVersion;
++      refreshContext();
++    }
++  });
++
++  async function run(label: string, action: () => Promise<void>) {
++    if (busyRef.current) return;
++    busyRef.current = true; setBusy(label); setError(''); setNotice('');
++    try { await action(); }
++    catch (cause) {
++      if (currentToken.current !== accessToken) return;
++      if (isUnauthorizedError(cause)) onUnauthorized();
++      else if (cause instanceof ChatApiError && cause.status === 422) {
++        setDraft(null); setPending(null); clearPending(ownerId, planId);
++        setError('草稿字段不符合要求，请重新生成后确认。');
++      }
++      else if (cause instanceof ChatApiError && cause.status === 409) {
++        setDraft(null); setPending(null); clearPending(ownerId, planId);
++        setError('计划或记录已变化，请重新读取并生成调整草稿。');
++        try { setContext(await getReviewContext(accessToken, planId)); } catch { /* Preserve conflict message. */ }
++      } else setError(cause instanceof Error ? cause.message : '操作失败，请重试。');
++    } finally {
++      busyRef.current = false;
++      if (currentToken.current === accessToken) setBusy('');
++    }
++  }
++
++  function submitRecord(event: FormEvent<HTMLFormElement>) {
++    event.preventDefault();
++    const summary = recordSummary.trim();
++    if (!recordTaskId || !summary || busyRef.current || pending) return;
++    const prior = recordRequest.current;
++    if (!prior || prior.taskId !== recordTaskId || prior.kind !== recordKind || prior.summary !== summary)
++      recordRequest.current = { id: crypto.randomUUID(), taskId: recordTaskId, kind: recordKind, summary };
++    const request = recordRequest.current!;
++    void run('record', async () => {
++      await recordTaskProgress(accessToken, request.taskId, request.kind, request.summary, request.id);
++      if (currentToken.current !== accessToken) return;
++      recordRequest.current = null;
++      setRecordSummary(''); setRecordTaskId(''); setDraft(null); setQuestions([]);
++      setNotice('记录已保存。请根据最新事实重新生成调整草稿。');
++      const value = await getReviewContext(accessToken, planId);
++      if (currentToken.current === accessToken) setContext(value);
++    });
++  }
++
++  function generate(event: FormEvent<HTMLFormElement>) {
++    event.preventDefault();
++    if (pending || busyRef.current || feedback.trim().length < 5) return;
++    setDraft(null); setQuestions([]);
++    void run('generate', async () => {
++      const result = await createReviewDraft(accessToken, planId, feedback.trim());
++      if (currentToken.current !== accessToken) return;
++      setDraft(result.status === 'draft' ? result.draft : null);
++      setQuestions(result.status === 'needs_clarification' ? result.questions : []);
++      if (result.status === 'draft') setNotice('调整草稿尚未保存。请核对每一项变化。');
++    });
++  }
++
++  function confirmed() {
++    clearPending(ownerId, planId); setPending(null); setDraft(null); setQuestions([]);
++    setNotice('调整已保存。');
++  }
++
++  async function refreshAfterConfirmation() {
++    // 回执是首次确认快照，当前事实应重新查询，避免重放旧回执覆盖新进度。
++    const value = await getReviewContext(accessToken, planId);
++    if (currentToken.current !== accessToken) return;
++    setContext(value); await onPlanChanged();
++  }
++
++  function confirm() {
++    if (busyRef.current || (!draft && !pending)) return;
++    const request = pending ?? { confirmation_id: crypto.randomUUID(), draft: draft! };
++    try { sessionStorage.setItem(pendingKey(ownerId, planId), JSON.stringify(request)); }
++    catch { /* Same tab keeps the request for safe retry. */ }
++    setPending(request);
++    void run('confirm', async () => {
++      await confirmReviewDraft(accessToken, planId, request);
++      if (currentToken.current !== accessToken) return;
++      confirmed(); await refreshAfterConfirmation();
++    });
++  }
++
++  function checkConfirmation() {
++    if (!pending) return;
++    void run('check', async () => {
++      try {
++        await getReviewConfirmation(accessToken, planId, pending.confirmation_id);
++        if (currentToken.current !== accessToken) return;
++        confirmed(); await refreshAfterConfirmation();
++      } catch (cause) {
++        if (cause instanceof ChatApiError && cause.status === 404)
++          throw new Error('尚未找到确认记录。请用同一次确认重试，避免重复写入。');
++        throw cause;
++      }
++    });
++  }
++
++  return <section className="mt-3 rounded-lg border border-white/10 p-3 text-xs">
++    <button type="button" disabled={Boolean(busy)} aria-expanded={open}
++      onClick={() => { setOpen(!open); if (!open) refreshContext(); }}
++      className="font-medium text-cyan-200 disabled:opacity-50">{open ? '收起复盘' : '复盘与调整计划'}</button>
++    {open && <div className="mt-3 space-y-3">
++      <button type="button" disabled={Boolean(busy)} onClick={refreshContext}
++        className="text-cyan-200 underline disabled:opacity-50">重新读取计划事实</button>
++      {busy === 'loading' && <p role="status">正在读取计划事实…</p>}
++      {context && <>
++        <p>待办 {context.counts.todo} · 进行中 {context.counts.in_progress} · 已完成 {context.counts.done}</p>
++        <p className="text-slate-400">{context.evidence_note}</p>
++        {context.topics.map(topic => <section key={topic.id}>
++          <h5 className="font-medium text-slate-200">{topic.title}</h5>
++          <ul className="mt-1 space-y-2">{topic.tasks.map(task => <li key={task.id}
++            className="rounded border border-white/10 p-2">
++            <p className="font-medium">{task.title} · {task.status === 'done' ? '已完成' : task.status === 'in_progress' ? '进行中' : '待办'}</p>
++            <p className="text-slate-300">最近进展：{task.progress_summary ?? '未记录'}；最近成果：{task.result_summary ?? '未记录'}</p>
++            <button type="button" disabled={Boolean(busy) || Boolean(pending)}
++              onClick={() => { setRecordTaskId(task.id); setRecordSummary(''); recordRequest.current = null; }}
++              className="mt-1 text-cyan-200 underline disabled:opacity-50">记录进展或成果</button>
++          </li>)}</ul>
++        </section>)}
++      </>}
++      {recordTaskId && <form onSubmit={submitRecord} className="rounded border border-white/10 p-2">
++        <p className="mb-2 font-medium">记录任务：{context?.topics.flatMap(topic => topic.tasks).find(task => task.id === recordTaskId)?.title}</p>
++        <label className="block" htmlFor={`record-kind-${planId}`}>记录类别</label>
++          <select id={`record-kind-${planId}`} disabled={Boolean(busy)} value={recordKind} onChange={event => setRecordKind(event.target.value as 'progress' | 'result')}
++            className="mt-1 w-full rounded border border-white/10 bg-slate-900 p-2">
++            <option value="progress">进展</option><option value="result">成果摘要</option>
++          </select>
++        <label className="mt-2 block" htmlFor={`record-summary-${planId}`}>记录内容</label>
++          <textarea id={`record-summary-${planId}`} disabled={Boolean(busy)} required maxLength={2000} value={recordSummary} onChange={event => setRecordSummary(event.target.value)}
++            className="mt-1 w-full rounded border border-white/10 bg-slate-900 p-2" rows={2} />
++        <div className="mt-2 flex gap-2">
++          <button disabled={Boolean(busy) || Boolean(pending)} className="rounded bg-violet-600 px-3 py-1 disabled:opacity-50">{busy === 'record' ? '正在保存…' : '保存记录'}</button>
++          <button type="button" disabled={Boolean(busy)} onClick={() => setRecordTaskId('')}
++            className="rounded border border-white/20 px-3 py-1">取消</button>
++        </div>
++      </form>}
++      <form onSubmit={generate}>
++        <label className="block" htmlFor={`review-feedback-${planId}`}>本次复盘与希望调整的内容</label>
++          <textarea id={`review-feedback-${planId}`} required minLength={5} maxLength={2000} value={feedback}
++            onChange={event => setFeedback(event.target.value)} disabled={Boolean(pending) || Boolean(busy)}
++            placeholder="例如：本周只完成了接口，接下来每周能投入四小时，请缩小测试任务范围。"
++            className="mt-1 w-full rounded border border-white/10 bg-slate-900 p-2" rows={3} />
++        <button disabled={Boolean(busy) || Boolean(pending)} className="mt-2 rounded bg-violet-600 px-3 py-1 disabled:opacity-50">
++          {busy === 'generate' ? '正在生成…' : '生成调整草稿'}
++        </button>
++      </form>
++      {questions.length > 0 && <div role="status">请补充：{questions.join('；')}</div>}
++      {draft && <section className="rounded border border-cyan-400/30 p-3">
++        <h5 className="font-medium">待确认的调整</h5>
++        <p className="mt-1">{draft.summary}</p>
++        <ul className="mt-2 space-y-2">{draft.changes.map((change, index) => <li key={`${change.task_id}:${change.field}:${index}`}
++          className="rounded bg-slate-900/70 p-2">
++          <strong>{context?.topics.flatMap(topic => topic.tasks).find(task => task.id === change.task_id)?.title ?? '任务'}</strong>
++          <span> · {fieldLabels[change.field]}</span>
++          <p>原值：{change.before ?? '无'} → 新值：{change.after ?? '无'}</p>
++          <p className="text-slate-400">原因：{change.reason}</p>
++        </li>)}</ul>
++        <div className="mt-3 flex flex-wrap gap-2">
++          <button type="button" disabled={Boolean(busy)} onClick={confirm}
++            className="rounded bg-violet-600 px-3 py-1 disabled:opacity-50">
++            {busy === 'confirm' ? '正在确认…' : pending ? '用同一次确认重试' : '确认调整'}
++          </button>
++          {pending ? <button type="button" disabled={Boolean(busy)} onClick={checkConfirmation}
++            className="rounded border border-white/20 px-3 py-1 disabled:opacity-50">查询确认结果</button>
++            : <button type="button" disabled={Boolean(busy)} onClick={() => { setDraft(null); setQuestions([]); setNotice('已取消草稿，正式计划未修改。'); }}
++              className="rounded border border-white/20 px-3 py-1">取消草稿</button>}
++        </div>
++        {pending && <p className="mt-2 text-amber-200">确认结果待核对时，请查询结果或用同一次确认重试。</p>}
++      </section>}
++      {pending && !draft && <div role="status" className="rounded border border-amber-400/30 p-2">
++        上次确认结果待核对。<button type="button" disabled={Boolean(busy)} onClick={checkConfirmation}
++          className="ml-2 text-cyan-200 underline">查询结果</button>
++        <button type="button" disabled={Boolean(busy)} onClick={confirm}
++          className="ml-2 text-cyan-200 underline">用同一次确认重试</button>
++      </div>}
++      {notice && <p role="status" className="text-emerald-200">{notice}</p>}
++      {error && <p role="alert" className="text-rose-300">{error}</p>}
++    </div>}
++  </section>;
++}
+diff --git a/src/lib/api.ts b/src/lib/api.ts
+index 17aed23..35be144 100644
+--- a/src/lib/api.ts
++++ b/src/lib/api.ts
+@@ -619,3 +619,149 @@ export async function getTodayAdvice(accessToken: string, pathId: string): Promi
+       doneCriteria: (suggestion as Record<string, unknown>).done_criteria as string | null,
+     } };
+ }
++
++export type ReviewTask = {
++  id: string; title: string; description: string | null; deliverable: string;
++  done_criteria: string; status: TaskStatus; due_date: string | null;
++  completed_at: string | null; progress_summary: string | null;
++  result_summary: string | null; result_recorded_at: string | null;
++};
++export type ReviewContext = {
++  path_id: string; title: string; summary: string; expected_weeks: number;
++  status: string; counts: Record<TaskStatus, number>; evidence_note: string;
++  topics: { id: string; title: string; tasks: ReviewTask[] }[];
++};
++export type ReviewField = 'title' | 'description' | 'deliverable' | 'done_criteria' | 'due_date';
++export type ReviewChange = {
++  task_id: string; field: ReviewField; before: string | null; after: string | null; reason: string;
++};
++export type ReviewDraft = {
++  path_id: string; base_digest: string; feedback: string; summary: string; changes: ReviewChange[];
++};
++export type ReviewResult = { plan: ReviewContext; summary: string; changes: ReviewChange[] };
++export type ConfirmReviewRequest = { confirmation_id: string; draft: ReviewDraft };
++
++function parseReviewContext(value: unknown): ReviewContext {
++  if (!isRecord(value) || !isUuid(value.path_id) || typeof value.title !== 'string' ||
++      typeof value.summary !== 'string' || typeof value.expected_weeks !== 'number' ||
++      typeof value.status !== 'string' || typeof value.evidence_note !== 'string' ||
++      !isRecord(value.counts) || !['todo', 'in_progress', 'done'].every(key =>
++        typeof (value.counts as Record<string, unknown>)[key] === 'number' &&
++        Number.isSafeInteger((value.counts as Record<string, unknown>)[key]) &&
++        ((value.counts as Record<string, number>)[key]) >= 0) ||
++      !Array.isArray(value.topics) || !value.topics.every(topic =>
++        isRecord(topic) && isUuid(topic.id) && typeof topic.title === 'string' &&
++        Array.isArray(topic.tasks) && topic.tasks.every(task => isRecord(task) &&
++          isUuid(task.id) && typeof task.title === 'string' &&
++          typeof task.deliverable === 'string' && typeof task.done_criteria === 'string' &&
++          ['todo', 'in_progress', 'done'].includes(String(task.status)) &&
++          ['description', 'due_date', 'completed_at', 'progress_summary',
++            'result_summary', 'result_recorded_at'].every(key => task[key] === null ||
++              typeof task[key] === 'string'))))
++    throw new ChatApiError('复盘事实响应格式无效。', 'protocol');
++  return value as ReviewContext;
++}
++
++function parseReviewChange(value: unknown): ReviewChange {
++  if (!isRecord(value) || !isUuid(value.task_id) ||
++      !['title', 'description', 'deliverable', 'done_criteria', 'due_date'].includes(String(value.field)) ||
++      (value.before !== null && typeof value.before !== 'string') ||
++      (value.after !== null && typeof value.after !== 'string') || typeof value.reason !== 'string')
++    throw new ChatApiError('调整字段响应格式无效。', 'protocol');
++  return value as ReviewChange;
++}
++
++function parseReviewResult(value: unknown): ReviewResult {
++  if (!isRecord(value) || typeof value.summary !== 'string' || !Array.isArray(value.changes))
++    throw new ChatApiError('调整结果响应格式无效。', 'protocol');
++  return { plan: parseReviewContext(value.plan), summary: value.summary,
++    changes: value.changes.map(parseReviewChange) };
++}
++
++export function restoreReviewRequest(value: unknown, pathId: string): ConfirmReviewRequest | null {
++  if (!isRecord(value) || !isUuid(value.confirmation_id) || !isRecord(value.draft)) return null;
++  const draft = value.draft;
++  if (draft.path_id !== pathId || typeof draft.base_digest !== 'string' ||
++      !/^[0-9a-f]{64}$/.test(draft.base_digest) || typeof draft.feedback !== 'string' ||
++      draft.feedback.trim().length < 5 || typeof draft.summary !== 'string' ||
++      draft.summary.trim().length < 10 || !Array.isArray(draft.changes) ||
++      draft.changes.length < 1 || draft.changes.length > 12) return null;
++  try {
++    return { confirmation_id: value.confirmation_id, draft: {
++      path_id: pathId, base_digest: draft.base_digest, feedback: draft.feedback,
++      summary: draft.summary, changes: draft.changes.map(parseReviewChange),
++    } };
++  } catch { return null; }
++}
++
++export async function getReviewContext(accessToken: string, pathId: string): Promise<ReviewContext> {
++  if (!isUuid(pathId)) throw new ChatApiError('计划标识无效。', 'protocol');
++  const payload = await responseJson(await apiFetch(`/api/paths/${pathId}/review-context`, {
++    headers: headers(accessToken),
++  }));
++  if (!isRecord(payload) || !isRecord(payload.data))
++    throw new ChatApiError('复盘事实响应格式无效。', 'protocol');
++  const context = parseReviewContext(payload.data);
++  if (context.path_id !== pathId) throw new ChatApiError('复盘事实与计划不匹配。', 'protocol');
++  return context;
++}
++
++export async function recordTaskProgress(accessToken: string, taskId: string,
++                                         kind: 'progress' | 'result', summary: string,
++                                         recordId: string): Promise<void> {
++  if (!isUuid(taskId) || !isUuid(recordId)) throw new ChatApiError('任务或记录标识无效。', 'protocol');
++  await responseJson(await apiFetch(`/api/tasks/${taskId}/records`, {
++    method: 'POST', headers: headers(accessToken),
++    body: JSON.stringify({ record_id: recordId, kind, summary }),
++  }));
++}
++
++export async function createReviewDraft(accessToken: string, pathId: string, feedback: string):
++  Promise<{ status: 'needs_clarification'; questions: string[] } | { status: 'draft'; draft: ReviewDraft }> {
++  if (!isUuid(pathId)) throw new ChatApiError('计划标识无效。', 'protocol');
++  const payload = await responseJson(await apiFetch(`/api/paths/${pathId}/review-drafts`, {
++    method: 'POST', headers: headers(accessToken), body: JSON.stringify({ feedback }),
++  }));
++  const data = isRecord(payload) && isRecord(payload.data) ? payload.data : null;
++  if (data?.status === 'needs_clarification' && Array.isArray(data.questions) &&
++      data.questions.every(item => typeof item === 'string'))
++    return { status: 'needs_clarification', questions: data.questions as string[] };
++  const draft = data?.draft;
++  if (data?.status !== 'draft' || !isRecord(draft) || draft.path_id !== pathId ||
++      typeof draft.base_digest !== 'string' || !/^[0-9a-f]{64}$/.test(draft.base_digest) ||
++      typeof draft.feedback !== 'string' || typeof draft.summary !== 'string' ||
++      !Array.isArray(draft.changes) || draft.changes.length < 1 || draft.changes.length > 12)
++    throw new ChatApiError('调整草稿响应格式无效。', 'protocol');
++  return { status: 'draft', draft: { path_id: pathId, base_digest: draft.base_digest,
++    feedback: draft.feedback, summary: draft.summary, changes: draft.changes.map(parseReviewChange) } };
++}
++
++export async function confirmReviewDraft(accessToken: string, pathId: string,
++                                         request: ConfirmReviewRequest): Promise<ReviewResult> {
++  if (!isUuid(pathId) || !isUuid(request.confirmation_id) || request.draft.path_id !== pathId)
++    throw new ChatApiError('调整确认标识无效。', 'protocol');
++  const payload = await responseJson(await apiFetch(`/api/paths/${pathId}/review-drafts/confirm`, {
++    method: 'POST', headers: headers(accessToken), body: JSON.stringify(request),
++  }));
++  if (!isRecord(payload) || !isRecord(payload.data) ||
++      payload.data.confirmation_id !== request.confirmation_id)
++    throw new ChatApiError('调整确认结果格式无效。', 'protocol');
++  const result = parseReviewResult(payload.data.review);
++  if (result.plan.path_id !== pathId) throw new ChatApiError('调整结果与计划不匹配。', 'protocol');
++  return result;
++}
++
++export async function getReviewConfirmation(accessToken: string, pathId: string,
++                                            confirmationId: string): Promise<ReviewResult> {
++  if (!isUuid(pathId) || !isUuid(confirmationId)) throw new ChatApiError('调整确认标识无效。', 'protocol');
++  const payload = await responseJson(await apiFetch(
++    `/api/paths/${pathId}/review-drafts/confirmations/${confirmationId}`, {
++      headers: headers(accessToken),
++    }));
++  if (!isRecord(payload) || !isRecord(payload.data) ||
++      payload.data.confirmation_id !== confirmationId)
++    throw new ChatApiError('调整回执响应格式无效。', 'protocol');
++  const result = parseReviewResult(payload.data.review);
++  if (result.plan.path_id !== pathId) throw new ChatApiError('调整回执与计划不匹配。', 'protocol');
++  return result;
++}
+diff --git a/tests/plan-review.test.ts b/tests/plan-review.test.ts
+new file mode 100644
+index 0000000..0aa8217
+--- /dev/null
++++ b/tests/plan-review.test.ts
+@@ -0,0 +1,121 @@
++import assert from 'node:assert/strict';
++import { afterEach, test } from 'node:test';
++import {
++  ChatApiError, confirmReviewDraft, createReviewDraft, getReviewConfirmation,
++  recordTaskProgress, restoreReviewRequest,
++  type ConfirmReviewRequest, type ReviewContext,
++} from '../src/lib/api.ts';
++
++const originalFetch = globalThis.fetch;
++afterEach(() => { globalThis.fetch = originalFetch; });
++
++const pathId = '00000000-0000-4000-8000-000000000001';
++const topicId = '00000000-0000-4000-8000-000000000002';
++const taskId = '00000000-0000-4000-8000-000000000003';
++const confirmationId = '00000000-0000-4000-8000-000000000004';
++const otherId = '00000000-0000-4000-8000-000000000005';
++const accessToken = 'test-only-token';
++const request: ConfirmReviewRequest = {
++  confirmation_id: confirmationId,
++  draft: {
++    path_id: pathId, base_digest: 'a'.repeat(64),
++    feedback: '本周只有四小时，请把接口测试缩小到三个主要场景。',
++    summary: '保留接口任务，仅将完成标准明确为三个主要场景通过测试。',
++    changes: [{ task_id: taskId, field: 'done_criteria', before: '全部接口测试通过',
++      after: '三个主要场景测试通过', reason: '根据本周可用时间缩小本次验证范围。' }],
++  },
++};
++const context: ReviewContext = {
++  path_id: pathId, title: '接口实践', summary: '实现并验证学习计划中的接口。',
++  expected_weeks: 2, status: 'active', counts: { todo: 1, in_progress: 0, done: 0 },
++  evidence_note: '任务事实来自用户记录，成果未经独立核验。',
++  topics: [{ id: topicId, title: '接口验证', tasks: [{
++    id: taskId, title: '编写接口测试', description: null, deliverable: '可运行的测试代码',
++    done_criteria: '三个主要场景测试通过', status: 'todo', due_date: null,
++    completed_at: null, progress_summary: null, result_summary: null, result_recorded_at: null,
++  }] }],
++};
++const savedReview = { plan: context, summary: request.draft.summary, changes: request.draft.changes };
++function protocolError(error: unknown) {
++  return error instanceof ChatApiError && error.source === 'protocol';
++}
++
++test('retries a lost progress response with the original record identity and content', async () => {
++  const recordId = confirmationId;
++  const bodies: unknown[] = [];
++  globalThis.fetch = async (url, init) => {
++    assert.equal(url, `/api/api/tasks/${taskId}/records`);
++    assert.equal(init?.method, 'POST');
++    assert.equal(new Headers(init?.headers).get('Authorization'), `Bearer ${accessToken}`);
++    bodies.push(JSON.parse(String(init?.body)));
++    if (bodies.length === 1) throw new TypeError('response lost after commit');
++    return Response.json({ data: { record: { id: recordId }, replayed: true } });
++  };
++  await assert.rejects(recordTaskProgress(accessToken, taskId, 'result', '三个测试通过', recordId),
++    (error: unknown) => error instanceof ChatApiError && error.source === 'network');
++  await recordTaskProgress(accessToken, taskId, 'result', '三个测试通过', recordId);
++  assert.deepEqual(bodies, [
++    { record_id: recordId, kind: 'result', summary: '三个测试通过' },
++    { record_id: recordId, kind: 'result', summary: '三个测试通过' },
++  ]);
++});
++
++test('restores a valid confirmation and rejects incomplete, malformed, or wrong-plan cache', () => {
++  assert.deepEqual(restoreReviewRequest(request, pathId), request);
++  const badValues: unknown[] = [
++    null, [], {}, { ...request, confirmation_id: 'not-a-uuid' },
++    { ...request, draft: { ...request.draft, path_id: otherId } },
++    { ...request, draft: { ...request.draft, base_digest: 'short' } },
++    { ...request, draft: { ...request.draft, feedback: ' ' } },
++    { ...request, draft: { ...request.draft, summary: '短' } },
++    { ...request, draft: { ...request.draft, changes: [] } },
++    { ...request, draft: { ...request.draft, changes: [{ ...request.draft.changes[0], field: 'status' }] } },
++    { ...request, draft: { ...request.draft, changes: [{ ...request.draft.changes[0], task_id: 'bad-task' }] } },
++  ];
++  for (const value of badValues) assert.equal(restoreReviewRequest(value, pathId), null);
++});
++
++test('confirms and queries the same adjustment using the path and confirmation identity', async () => {
++  const seen: string[] = [];
++  globalThis.fetch = async (url, init) => {
++    seen.push(String(url));
++    if (init?.method === 'POST') {
++      assert.equal(url, `/api/api/paths/${pathId}/review-drafts/confirm`);
++      assert.deepEqual(JSON.parse(String(init.body)), request);
++    } else assert.equal(url, `/api/api/paths/${pathId}/review-drafts/confirmations/${confirmationId}`);
++    return Response.json({ data: { confirmation_id: confirmationId, review: savedReview } });
++  };
++  assert.deepEqual(await confirmReviewDraft(accessToken, pathId, request), savedReview);
++  assert.deepEqual(await getReviewConfirmation(accessToken, pathId, confirmationId), savedReview);
++  assert.equal(seen.length, 2);
++});
++
++test('rejects confirmation and receipt responses for a different identity or plan', async () => {
++  for (const response of [
++    { confirmation_id: otherId, review: savedReview },
++    { confirmation_id: confirmationId, review: { ...savedReview, plan: { ...context, path_id: otherId } } },
++  ]) {
++    globalThis.fetch = async () => Response.json({ data: response });
++    await assert.rejects(confirmReviewDraft(accessToken, pathId, request), protocolError);
++    await assert.rejects(getReviewConfirmation(accessToken, pathId, confirmationId), protocolError);
++  }
++});
++
++test('parses an unsaved draft and clarification without treating either as a saved adjustment', async () => {
++  const feedback = request.draft.feedback;
++  globalThis.fetch = async (url, init) => {
++    assert.equal(url, `/api/api/paths/${pathId}/review-drafts`);
++    assert.equal(init?.method, 'POST');
++    assert.deepEqual(JSON.parse(String(init?.body)), { feedback });
++    return Response.json({ data: { status: 'draft', draft: request.draft } });
++  };
++  assert.deepEqual(await createReviewDraft(accessToken, pathId, feedback), {
++    status: 'draft', draft: request.draft,
++  });
++  globalThis.fetch = async () => Response.json({ data: {
++    status: 'needs_clarification', questions: ['目前卡在哪个任务？'],
++  } });
++  assert.deepEqual(await createReviewDraft(accessToken, pathId, feedback), {
++    status: 'needs_clarification', questions: ['目前卡在哪个任务？'],
++  });
++});
