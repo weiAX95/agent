@@ -32,8 +32,9 @@ async def generate_metered_plan_draft(
     generator: Callable[[DraftInput], DraftOutput],
     admission: RunAdmission | None = None,
     trace_id: str | None = None,
+    on_run_started: Callable[[uuid.UUID], None] | None = None,
 ) -> tuple[DraftOutput, uuid.UUID]:
-    """计划类草稿先持久化 Run 并申请预算，再把计量身份传到模型线程。"""
+    """先持久化 Run；启动回调使调用方可在模型或结算失败时关联同一运行。"""
     limits = RunLimits(max_steps=1, timeout_seconds=PLAN_DRAFT_TIMEOUT_SECONDS)
     run = new_plan_draft_run(owner_id, uuid.uuid4(), limits)
     try:
@@ -49,6 +50,8 @@ async def generate_metered_plan_draft(
     admitted = False
     terminal = RunStatus.FAILED
     try:
+        if on_run_started is not None:
+            on_run_started(run.id)
         if admission is not None:
             await admission.admit(db, run.id, owner_id, limits.timeout_seconds)
             admitted = True

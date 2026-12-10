@@ -56,6 +56,7 @@ class PlanDraftApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.json()["status"], "needs_clarification")
         self.assertEqual(len(response.json()["questions"]), 2)
         self.assertIsNone(response.json()["draft"])
+        self.assertNotIn("X-Run-ID", response.headers)
         generate.assert_not_called()
         self.assertEqual(await self.runs(), [])
 
@@ -86,6 +87,7 @@ class PlanDraftApiTests(unittest.IsolatedAsyncioTestCase):
         runs = await self.runs()
         self.assertEqual(len(runs), 1)
         self.assertEqual(observed[0].run_id, runs[0].id)
+        self.assertEqual(response.headers["X-Run-ID"], str(runs[0].id))
         self.assertEqual(observed[0].owner_id, self.owner)
         self.assertEqual((runs[0].run_kind, runs[0].status), ("plan_draft", "succeeded"))
         self.assertIsNone(runs[0].session_id)
@@ -97,6 +99,8 @@ class PlanDraftApiTests(unittest.IsolatedAsyncioTestCase):
             unauthorized = await self.request(self.valid_request)
         self.assertEqual(invalid.status_code, 422)
         self.assertEqual(unauthorized.status_code, 401)
+        self.assertNotIn("X-Run-ID", invalid.headers)
+        self.assertNotIn("X-Run-ID", unauthorized.headers)
         generate.assert_not_called()
         self.assertEqual(await self.runs(), [])
 
@@ -105,7 +109,30 @@ class PlanDraftApiTests(unittest.IsolatedAsyncioTestCase):
             response = await self.request(self.valid_request)
         self.assertEqual(response.status_code, 502)
         self.assertEqual(response.json()["detail"], "计划草稿生成失败，请稍后重试")
-        self.assertEqual((await self.runs())[0].status, "failed")
+        run = (await self.runs())[0]
+        self.assertEqual(run.status, "failed")
+        self.assertEqual(response.headers["X-Run-ID"], str(run.id))
+
+    async def test_finalization_failure_keeps_original_run_identity(self):
+        class Admission:
+            async def admit(self, *_args):
+                pass
+
+            async def after_execution(self, *_args):
+                raise RuntimeError("settlement unavailable")
+
+        self.app.state.gateway_admission = Admission()
+        draft = PlanDraft(
+            title="FastAPI 学习计划", summary="四周完成接口开发与验证。",
+            topics=[PlanTopic(title="接口基础", tasks=[PlanTask(
+                title="实现接口", deliverable="可运行 API", done_criteria="请求返回 200",
+            )])],
+        )
+        with patch("api.routers.plan_drafts.generate_plan_draft", return_value=draft), \
+             self.assertLogs("api.plan_draft_run", level="ERROR"):
+            response = await self.request(self.valid_request)
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.headers["X-Run-ID"], str((await self.runs())[0].id))
 
     async def test_gateway_admission_precedes_model_and_settles_terminal_run(self):
         events = []
@@ -152,6 +179,7 @@ class PlanDraftApiTests(unittest.IsolatedAsyncioTestCase):
             response = await self.request(self.valid_request)
         self.assertEqual(response.status_code, 429)
         self.assertEqual(response.json()["detail"]["code"], "GATEWAY_RPM_EXCEEDED")
+        self.assertEqual(response.headers["X-Run-ID"], str((await self.runs())[0].id))
         generate.assert_not_called()
         self.assertEqual((await self.runs())[0].status, "failed")
 
