@@ -33,6 +33,7 @@ jobs:
         run: |
           python -m unittest discover -s tests -p 'test_checkpoint_flow.py' -v
           python -m unittest discover -s tests -p 'test_memory_update.py' -v
+          python -m unittest discover -s tests -p 'test_memory_client.py' -v
           python -m unittest discover -s tests -p 'test_recall_routing.py' -v
           python -m unittest discover -s tests -p 'test_stream_recovery.py' -v
           python -m unittest discover -s tests -p 'test_chat_workflow.py' -v
@@ -42,6 +43,8 @@ jobs:
           python -m unittest discover -s tests -p 'test_chat_persistence.py' -v
           python -m unittest discover -s tests -p 'test_chat_api.py' -v
           python -m unittest discover -s tests -p 'test_plan_drafts.py' -v
+          python -m unittest discover -s tests -p 'test_plan_draft_generation.py' -v
+          python -m unittest discover -s tests -p 'test_plan_draft_execution.py' -v
           python -m unittest discover -s tests -p 'test_plan_confirmation.py' -v
           python -m unittest discover -s tests -p 'test_daily_progress.py' -v
           python -m unittest discover -s tests -p 'test_plan_reviews.py' -v

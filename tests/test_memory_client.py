@@ -1,0 +1,111 @@
+"""Pure memory imports work without optional embeddings/Milvus dependencies."""
+
+import os
+from pathlib import Path
+import subprocess
+import sys
+import textwrap
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+BLOCK_OPTIONAL_AND_NETWORK = """
+import importlib.abc
+import socket
+import sys
+
+blocked = {"langchain_huggingface", "pymilvus"}
+attempts = []
+
+class BlockOptional(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split(".")[0] in blocked:
+            attempts.append(fullname)
+            raise ModuleNotFoundError("optional dependency disabled: " + fullname, name=fullname)
+
+sys.meta_path.insert(0, BlockOptional())
+
+def no_network(*args, **kwargs):
+    raise AssertionError("offline memory regression must not access the network")
+
+socket.create_connection = no_network
+socket.socket.connect = no_network
+socket.socket.connect_ex = no_network
+"""
+
+
+class MemoryClientOptionalDependencyTests(unittest.TestCase):
+    def run_isolated(self, source):
+        environment = os.environ.copy()
+        environment.update({
+            "PYTHONPATH": str(ROOT),
+            "DATABASE_URL": "sqlite+aiosqlite:///:memory:",
+            "JWT_SIGNING_KEY": "offline-test-only-key-never-use-in-production",
+            "JWT_VERIFYING_KEY": "offline-test-only-key-never-use-in-production",
+            "JWT_ISSUER": "offline-tests", "JWT_AUDIENCE": "offline-tests",
+            "OPENAI_API_KEY": "offline-test-only", "OPENAI_MODEL": "offline-model",
+            "OPENAI_BASE_URL": "https://not-used.invalid/v1", "MODEL_UPSTREAMS_JSON": "",
+        })
+        child = subprocess.run(
+            [sys.executable, "-c", BLOCK_OPTIONAL_AND_NETWORK + textwrap.dedent(source)],
+            cwd=ROOT, env=environment, capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(child.returncode, 0, (child.stdout + child.stderr)[-2500:])
+
+    def test_client_and_context_import_without_loading_optional_resources(self):
+        self.run_isolated("""
+            from src.agent.memory import client as memory
+            from src.agent.memory import context
+
+            assert callable(context._prepare_chat)
+            assert isinstance(memory.client, memory._DeferredResource)
+            assert isinstance(memory.embed_model, memory._DeferredResource)
+            assert vars(memory.client)["_factory"] is memory.get_client
+            assert vars(memory.embed_model)["_factory"] is memory.get_embed_model
+            assert memory.get_client.cache_info().currsize == 0
+            assert memory.get_embed_model.cache_info().currsize == 0
+            memory.close_memory_resources()
+            assert attempts == [], attempts
+            assert not blocked.intersection(sys.modules)
+        """)
+
+    def test_factories_explicitly_fail_when_their_optional_dependencies_are_missing(self):
+        self.run_isolated("""
+            from src.agent.memory import client as memory
+
+            assert attempts == []
+            for factory, dependency in ((memory.get_embed_model, "langchain_huggingface"),
+                                        (memory.get_client, "pymilvus")):
+                count = len(attempts)
+                try:
+                    factory()
+                except ModuleNotFoundError as error:
+                    assert error.name == dependency, error
+                else:
+                    raise AssertionError("missing optional dependency must not yield a fake resource")
+                assert attempts[count:] == [dependency], attempts
+                assert memory.get_client.cache_info().currsize == 0
+                assert memory.get_embed_model.cache_info().currsize == 0
+        """)
+
+    def test_unified_components_run_without_optional_resources_and_keep_pending_cases(self):
+        self.run_isolated("""
+            from tools import unified_eval
+
+            result = unified_eval.run(unified_eval.load_catalog())
+            report = unified_eval.report(result)
+            counts = report["domains"].values()
+            assert sum(domain["pass"] for domain in counts) == 56
+            assert sum(domain["not_run"] for domain in counts) == 24
+            assert sum(domain["fail"] for domain in counts) == 0
+            assert report["quality_baseline"] is False
+            assert attempts == [], attempts
+            assert not blocked.intersection(sys.modules)
+            from src.agent.memory import client as memory
+            assert memory.get_client.cache_info().currsize == 0
+            assert memory.get_embed_model.cache_info().currsize == 0
+        """)
+
+
+if __name__ == "__main__":
+    unittest.main()

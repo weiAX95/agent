@@ -1,15 +1,20 @@
 """验证每次 HTTP 发送都有独立记录，并覆盖同步、异步与流式取消。"""
 
+import asyncio
+import time
 import unittest
 import uuid
+from unittest.mock import Mock
 
 import httpx
 from langchain_openai import ChatOpenAI
 
 from src.agent.model_gateway import ModelGatewayConfig, build_model
+from src.agent.plan_draft_control import PlanDraftExecution, active_plan_draft_execution
 from src.agent.physical_transport import (
     AsyncMeteredClient, MeteredClient, MeteredRun, active_metered_run,
 )
+from src.agent.run_policy import RunLimitError
 
 
 class Sink:
@@ -39,6 +44,20 @@ class Sink:
         self.record_usage(call_id, status, usage)
 
 
+class InvalidatingSink(Sink):
+    def __init__(self, execution, expire):
+        super().__init__()
+        self.execution, self.expire = execution, expire
+
+    def start(self, run, provider, model):
+        call_id = super().start(run, provider, model)
+        if self.expire:
+            self.execution.deadline = time.monotonic() - 1
+        else:
+            self.execution.cancelled.set()
+        return call_id
+
+
 class PhysicalTransportTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.sink = Sink()
@@ -46,6 +65,78 @@ class PhysicalTransportTests(unittest.IsolatedAsyncioTestCase):
 
     def tearDown(self):
         active_metered_run.reset(self.run_token)
+
+    def test_sync_cancelled_or_expired_plan_never_starts_sink_or_http(self):
+        for expire in (False, True):
+            with self.subTest(expire=expire):
+                execution = PlanDraftExecution(deadline=time.monotonic() - 1 if expire else time.monotonic() + 60)
+                if not expire:
+                    execution.cancelled.set()
+                sink, upstream = Sink(), Mock(return_value=httpx.Response(200, json={}))
+                token = active_plan_draft_execution.set(execution)
+                try:
+                    with MeteredClient(sink, "openai", "test-model", transport=httpx.MockTransport(upstream)) as client:
+                        with self.assertRaises(RunLimitError if expire else asyncio.CancelledError) as caught:
+                            client.post("https://example.test/v1/chat/completions")
+                finally:
+                    active_plan_draft_execution.reset(token)
+                if expire:
+                    self.assertEqual(caught.exception.code, "RUN_DEADLINE_EXCEEDED")
+                upstream.assert_not_called()
+                self.assertEqual((sink.started, sink.finished, sink.usage), ([], [], []))
+
+    async def test_async_cancelled_or_expired_plan_never_starts_sink_or_http(self):
+        for expire in (False, True):
+            with self.subTest(expire=expire):
+                execution = PlanDraftExecution(deadline=time.monotonic() - 1 if expire else time.monotonic() + 60)
+                if not expire:
+                    execution.cancelled.set()
+                sink, upstream = Sink(), Mock(return_value=httpx.Response(200, json={}))
+                token = active_plan_draft_execution.set(execution)
+                try:
+                    async with AsyncMeteredClient(sink, "openai", "test-model", transport=httpx.MockTransport(upstream)) as client:
+                        with self.assertRaises(RunLimitError if expire else asyncio.CancelledError) as caught:
+                            await client.post("https://example.test/v1/responses")
+                finally:
+                    active_plan_draft_execution.reset(token)
+                if expire:
+                    self.assertEqual(caught.exception.code, "RUN_DEADLINE_EXCEEDED")
+                upstream.assert_not_called()
+                self.assertEqual((sink.started, sink.finished, sink.usage), ([], [], []))
+
+    def test_sync_guard_rechecks_after_sink_start_before_http(self):
+        for expire in (False, True):
+            with self.subTest(expire=expire):
+                execution = PlanDraftExecution(deadline=time.monotonic() + 60)
+                sink, upstream = InvalidatingSink(execution, expire), Mock(return_value=httpx.Response(200, json={}))
+                token = active_plan_draft_execution.set(execution)
+                try:
+                    with MeteredClient(sink, "openai", "test-model", transport=httpx.MockTransport(upstream)) as client:
+                        with self.assertRaises(RunLimitError if expire else asyncio.CancelledError):
+                            client.post("https://example.test/v1/chat/completions")
+                finally:
+                    active_plan_draft_execution.reset(token)
+                upstream.assert_not_called()
+                self.assertEqual(len(sink.started), 1)
+                self.assertEqual(sink.finished, [(sink.started[0][0], "timed_out" if expire else "cancelled")])
+                self.assertEqual(sink.usage, [])
+
+    async def test_async_guard_rechecks_after_sink_start_before_http(self):
+        for expire in (False, True):
+            with self.subTest(expire=expire):
+                execution = PlanDraftExecution(deadline=time.monotonic() + 60)
+                sink, upstream = InvalidatingSink(execution, expire), Mock(return_value=httpx.Response(200, json={}))
+                token = active_plan_draft_execution.set(execution)
+                try:
+                    async with AsyncMeteredClient(sink, "openai", "test-model", transport=httpx.MockTransport(upstream)) as client:
+                        with self.assertRaises(RunLimitError if expire else asyncio.CancelledError):
+                            await client.post("https://example.test/v1/responses")
+                finally:
+                    active_plan_draft_execution.reset(token)
+                upstream.assert_not_called()
+                self.assertEqual(len(sink.started), 1)
+                self.assertEqual(sink.finished, [(sink.started[0][0], "timed_out" if expire else "cancelled")])
+                self.assertEqual(sink.usage, [])
 
     def test_sync_retries_are_separate_physical_calls(self):
         attempts = 0

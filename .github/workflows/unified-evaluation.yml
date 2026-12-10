@@ -11,7 +11,6 @@ jobs:
   evaluate:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -27,6 +26,7 @@ jobs:
           JWT_ISSUER: 'offline-tests'
           JWT_AUDIENCE: 'offline-tests'
         run: |
+          python -m unittest discover -s tests -p 'test_memory_client.py' -q
           python -m unittest discover -s tests -p 'test_unified_eval.py' -q
           python -m tools.unified_eval validate
           python -m tools.unified_eval run --out output/unified/ci-run.json

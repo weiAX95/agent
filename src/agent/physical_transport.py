@@ -9,6 +9,8 @@ from typing import Protocol
 import httpx
 
 from src.agent.provider_usage import ProviderUsageParser
+from src.agent.plan_draft_control import check_plan_draft_active
+from src.agent.run_policy import RunLimitError
 from src.agent.usage_pricing import TokenUsage
 
 
@@ -41,6 +43,8 @@ def _is_model_request(request: httpx.Request) -> bool:
 
 
 def _error_status(exc: BaseException) -> str:
+    if isinstance(exc, RunLimitError) and exc.code == "RUN_DEADLINE_EXCEEDED":
+        return "timed_out"
     if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
         return "timed_out"
     if isinstance(exc, asyncio.CancelledError):
@@ -124,8 +128,10 @@ class MeteredClient(httpx.Client):
         if run is None or not _is_model_request(request):
             return super().send(request, **kwargs)
         # start 事务必须先提交；异常时直接拒绝发送，避免产生无主上游费用。
+        check_plan_draft_active()
         call_id = self.sink.start(run, self.provider, self.model)
         try:
+            check_plan_draft_active()
             response = super().send(request, **kwargs)
         except BaseException as exc:
             self.sink.finish(call_id, _error_status(exc))
@@ -153,8 +159,10 @@ class AsyncMeteredClient(httpx.AsyncClient):
         run = active_metered_run.get()
         if run is None or not _is_model_request(request):
             return await super().send(request, **kwargs)
+        check_plan_draft_active()
         call_id = await self.sink.astart(run, self.provider, self.model)
         try:
+            check_plan_draft_active()
             response = await super().send(request, **kwargs)
         except BaseException as exc:
             await self.sink.afinish(call_id, _error_status(exc))
