@@ -44,6 +44,7 @@ async def create_review_draft(
     path_id: uuid.UUID,
     request: ReviewDraftRequest,
     http_request: Request,
+    response: Response,
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -54,25 +55,32 @@ async def create_review_draft(
         validate_review_proposal(proposal, input_data[0])
         return proposal
 
+    run_headers = {}
+
+    def on_run_started(run_id):
+        run_headers["X-Run-ID"] = str(run_id)
+
     try:
-        proposal, _run_id = await generate_metered_plan_draft(
+        proposal, run_id = await generate_metered_plan_draft(
             db, owner_id(current_user), (context, request.feedback), generate,
             getattr(http_request.app.state, "gateway_admission", None),
             http_request.scope.get("gateway_trace_id"),
+            on_run_started,
         )
     except (AdmissionDenied, AdmissionUnavailable, BudgetExceeded,
             BudgetNotConfigured) as exc:
         code = exc.code
         status = 429 if code in {"GATEWAY_RPM_EXCEEDED", "GATEWAY_CONCURRENCY_EXCEEDED",
                                  "GATEWAY_BUDGET_EXCEEDED"} else 503
-        raise HTTPException(status, {"code": code, "message": GATEWAY_ERROR_MESSAGES[code]}) from exc
+        raise HTTPException(status, {"code": code, "message": GATEWAY_ERROR_MESSAGES[code]}, headers=run_headers) from exc
     except PlanDraftRunStateError as exc:
-        raise HTTPException(503, "复盘草稿执行状态待核对，请勿直接重复生成。") from exc
+        raise HTTPException(503, "复盘草稿执行状态待核对，请勿直接重复生成。", headers=run_headers) from exc
     except InvalidReviewProposal as exc:
-        raise HTTPException(502, "调整草稿与当前任务不一致，请重试。") from exc
+        raise HTTPException(502, "调整草稿与当前任务不一致，请重试。", headers=run_headers) from exc
     except Exception as exc:
         logger.exception("Review draft generation failed for path=%s", path_id)
-        raise HTTPException(502, "调整草稿生成失败，请稍后重试。") from exc
+        raise HTTPException(502, "调整草稿生成失败，请稍后重试。", headers=run_headers) from exc
+    response.headers["X-Run-ID"] = str(run_id)
     if not proposal.changes:
         return {"code": 0, "data": {"status": "needs_clarification",
                                     "questions": [proposal.summary]}, "message": "ok"}

@@ -14,11 +14,12 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from api.auth import get_current_user
 from api.db import get_db
-from api.models import LearningPath, PlanReviewConfirmation, Task, TaskProgressEntry, Topic
+from api.models import AgentRun, LearningPath, PlanReviewConfirmation, Task, TaskProgressEntry, Topic
 from api.routers.plan_reviews import router
 from api.routers.tasks import router as task_router
 from api.review_drafts import ReviewProposal, context_digest
 from src.agent.task_tool import read_plan_review
+from src.agent.physical_transport import active_metered_run
 
 
 class PlanReviewContextTests(unittest.IsolatedAsyncioTestCase):
@@ -35,8 +36,11 @@ class PlanReviewContextTests(unittest.IsolatedAsyncioTestCase):
             await conn.exec_driver_sql("CREATE TABLE users (id CHAR(32) PRIMARY KEY)")
             await conn.exec_driver_sql("INSERT INTO users (id) VALUES (?), (?)",
                                        (uuid.UUID(self.owner).hex, uuid.UUID(self.other).hex))
+            for name in ("chat_sessions", "chat_messages"):
+                await conn.exec_driver_sql(f"CREATE TABLE {name} (id CHAR(32) PRIMARY KEY)")
             for table in (LearningPath.__table__, Topic.__table__, Task.__table__,
-                          TaskProgressEntry.__table__, PlanReviewConfirmation.__table__):
+                          TaskProgressEntry.__table__, PlanReviewConfirmation.__table__,
+                          AgentRun.__table__):
                 await conn.run_sync(table.create)
         self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
         async with self.sessions() as db:
@@ -367,6 +371,64 @@ class PlanReviewContextTests(unittest.IsolatedAsyncioTestCase):
                 )
             self.assertEqual(forbidden.status_code, 403)
             model.assert_not_called()
+
+    async def test_review_headers_identify_real_runs_for_draft_clarification_and_failure(self):
+        observed = []
+        proposal = ReviewProposal.model_validate({
+            "summary": "根据实际进展，补充测试任务的完成标准。",
+            "changes": [{
+                "task_id": str(self.second_id), "field": "title",
+                "before": "编写测试", "after": "编写接口集成测试",
+                "reason": "用户希望验证实际接口请求的行为。",
+            }],
+        })
+
+        def generate(_request):
+            observed.append(active_metered_run.get().run_id)
+            return proposal
+
+        async with AsyncClient(transport=ASGITransport(app=self.app),
+                               base_url="http://test") as client:
+            with patch("api.routers.plan_reviews.generate_review_proposal", side_effect=generate):
+                draft = await client.post(
+                    f"/api/paths/{self.path_id}/review-drafts",
+                    json={"feedback": "请把测试任务明确为接口集成测试。"},
+                )
+            self.assertEqual(draft.status_code, 200)
+            self.assertEqual(draft.headers["X-Run-ID"], str(observed[-1]))
+            proposal = ReviewProposal(summary="请补充延期原因以及下一周能投入的小时数。", changes=[])
+            with patch("api.routers.plan_reviews.generate_review_proposal", side_effect=generate):
+                clarification = await client.post(
+                    f"/api/paths/{self.path_id}/review-drafts",
+                    json={"feedback": "进度变慢了，请帮我复盘一下。"},
+                )
+            self.assertEqual(clarification.json()["data"]["status"], "needs_clarification")
+            self.assertEqual(clarification.headers["X-Run-ID"], str(observed[-1]))
+            # 使用契约有效但业务无变化的模型建议触发生成后的服务端校验错误。
+            proposal = ReviewProposal.model_validate({
+                "summary": "请核对测试任务是否需要调整以及具体调整范围。",
+                "changes": [{
+                    "task_id": str(self.second_id), "field": "title", "before": "编写测试",
+                    "after": "编写测试", "reason": "这项建议没有任何实际变化。",
+                }],
+            })
+            with patch("api.routers.plan_reviews.generate_review_proposal", side_effect=generate):
+                failed = await client.post(
+                    f"/api/paths/{self.path_id}/review-drafts",
+                    json={"feedback": "请检查测试任务是否需要调整。"},
+                )
+            self.assertEqual(failed.status_code, 502)
+            self.assertEqual(failed.headers["X-Run-ID"], str(observed[-1]))
+            invalid = await client.post(
+                f"/api/paths/{self.path_id}/review-drafts", json={"feedback": "短"},
+            )
+            self.assertEqual(invalid.status_code, 422)
+            self.assertNotIn("X-Run-ID", invalid.headers)
+        async with self.sessions() as db:
+            runs = (await db.scalars(select(AgentRun).order_by(AgentRun.created_at, AgentRun.id))).all()
+            self.assertEqual(len(runs), 3)
+            self.assertEqual({run.id for run in runs}, set(observed))
+            self.assertEqual(sorted(run.status for run in runs), ["failed", "succeeded", "succeeded"])
 
     async def test_confirmation_is_atomic_replayable_and_queryable(self):
         body = await self.confirmation_body()

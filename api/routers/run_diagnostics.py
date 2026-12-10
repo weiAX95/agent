@@ -48,6 +48,55 @@ async def recent_runs(
     } for run in runs]}, "message": "ok"}
 
 
+@recent_router.get("/{run_id}/metrics")
+async def run_metrics(
+    run_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """按用户读取聊天或草稿 Run 的计量，不包含调用正文与连接配置。"""
+    owner = owner_id(current_user)
+    run = await db.scalar(select(AgentRun).where(
+        AgentRun.id == run_id, AgentRun.owner_id == owner,
+    ))
+    if run is None:
+        raise HTTPException(404, "运行不存在")
+    calls = (await db.scalars(select(GatewayModelCall).where(
+        GatewayModelCall.run_id == run_id, GatewayModelCall.owner_id == owner,
+    ))).all()
+    receipts = (await db.scalars(select(GatewayUsageEvent).where(
+        GatewayUsageEvent.call_id.in_([call.id for call in calls]),
+    ))).all() if calls else []
+    costs, _selected_costs = summarize_run_usage(calls, receipts)
+    # 用量与费率独立：无价格的供应商回执仍能证明 token；传输/人工估算不算供应商 usage。
+    selected_usage = {}
+    for receipt in sorted(receipts, key=lambda row: (row.created_at, row.id), reverse=True):
+        if receipt.source == "provider" and not receipt.is_estimated:
+            selected_usage.setdefault(receipt.call_id, receipt)
+    known_input = sum(row.input_tokens for row in selected_usage.values()
+                      if row.input_tokens is not None)
+    known_output = sum(row.output_tokens for row in selected_usage.values()
+                       if row.output_tokens is not None)
+    usage_known = sum(row.input_tokens is not None and row.output_tokens is not None
+                      for row in selected_usage.values())
+    all_usage_known = usage_known == len(calls)
+    return {"code": 0, "data": {
+        "run_id": str(run.id), "run_kind": run.run_kind, "status": run.status,
+        "call_count": len(calls), "usage_known_call_count": usage_known,
+        "unknown_usage_call_count": len(calls) - usage_known,
+        "known_input_tokens": known_input, "known_output_tokens": known_output,
+        "input_tokens": known_input if all_usage_known else None,
+        "output_tokens": known_output if all_usage_known else None,
+        "costs_by_currency": {currency: str(cost) for currency, cost
+                              in sorted(costs.costs_by_currency.items())},
+        "priced_call_count": costs.priced_call_count,
+        "unknown_cost_call_count": costs.unknown_cost_call_count,
+        "models": sorted({call.model for call in calls}),
+        "price_version_ids": sorted({call.price_version_id for call in calls
+                                      if call.price_version_id is not None}),
+    }, "message": "ok"}
+
+
 @router.get("/{session_id}/requests/{request_id}/diagnostics")
 async def request_diagnostics(
     session_id: uuid.UUID,
