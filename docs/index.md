@@ -8,6 +8,7 @@
 | --- | --- |
 | 产品版本与下一步 | [产品路线](../tasks/plan.md)、[执行清单](../tasks/todo.md) |
 | 目标到计划草稿 | [T3 接口与状态](plan_draft_current.md)、[实施步骤](../tasks/plan_draft_t3.md) |
+| 计划草稿结构修正 | [一次修正与取消边界](plan_schema_repair.md)、[第三轮验收](plan_schema_repair_results_20261210.md) |
 | 草稿确认保存 | [T4 接口与恢复](plan_confirmation_t4.md) |
 | 聊天、主子 Agent、执行过程 | [正式聊天业务图](graph.md) |
 | 共享知识库 RAG | [当前实现与接口](knowledge_rag_current.md)、[修改待办](rag/todo.md)、[操作说明](rag/operations.md)、[实测结果](rag/verification.md) |
