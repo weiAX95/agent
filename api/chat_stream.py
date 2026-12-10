@@ -89,6 +89,29 @@ def persisted_chat_response(turn, agent, chat_stream, usage_payload,
         async def on_activity(agent_name, status, details=None):
             if controller is not None:
                 controller.check_active()
+            if agent_name in {"read_today_tasks", "read_plan_review"} and status in {"started", "completed", "failed"}:
+                label = "计划复盘" if agent_name == "read_plan_review" else "今日任务"
+                summary = f"正在读取{label}事实"
+                if status == "failed":
+                    summary = f"{label}读取未完成"
+                elif status == "completed":
+                    result_status = details.get("status") if isinstance(details, dict) else None
+                    summary = {
+                        "no_plan": "没有进行中的计划",
+                        "needs_selection": "已找到多个计划，请选择后继续",
+                        "not_found": "当前用户没有可读取的指定计划",
+                    }.get(result_status, f"{label}事实已读取")
+                    data = details.get("data") if isinstance(details, dict) else None
+                    counts = data.get("counts") if isinstance(data, dict) else None
+                    if result_status == "ok" and isinstance(counts, dict) and all(
+                        type(counts.get(key)) is int and counts[key] >= 0
+                        for key in ("todo", "in_progress", "done")
+                    ):
+                        summary += (f"：待办 {counts['todo']} 项、进行中 {counts['in_progress']} 项、"
+                                    f"已完成 {counts['done']} 项；成果仅为用户记录")
+                event = await turn.append_event("answer", status, summary)
+                await queue.put(("agent_step", event))
+                return
             if agent_name == "progress" and status == "started" and isinstance(details, dict):
                 summary = details.get("summary")
                 if isinstance(summary, str) and summary.strip():

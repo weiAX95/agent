@@ -191,6 +191,99 @@ class ChatPersistenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((rows[0].stage, rows[0].status, rows[0].summary),
                          ("answer", "started", "先比较两种方案的成本"))
 
+    async def test_task_fact_events_are_ordered_private_and_not_emitted_again_on_replay(self):
+        request_id = uuid.uuid4()
+        turn = await self.begin(request_id, message="请查看今天的任务并复盘")
+        private_id = str(uuid.uuid4())
+        private_summary = "工具原始私人成果摘要不得出现在进度事件"
+        model_calls = []
+
+        async def model(**kwargs):
+            model_calls.append(1)
+            for tool in ("read_today_tasks", "read_plan_review"):
+                await kwargs["on_activity"](tool, "started")
+                await kwargs["on_activity"](tool, "completed", {
+                    "status": "ok", "data": {
+                        "path_id": private_id, "result_summary": private_summary,
+                        "counts": {"todo": 2, "in_progress": 1, "done": 3},
+                    },
+                    "sources": [f"https://example.com/{private_id}"],
+                })
+            await kwargs["on_token"]("已有三项记录完成，成果未经核验。")
+            return "done", "已有三项记录完成，成果未经核验。", "skipped"
+
+        frames, streamed_events = [], []
+        async for frame in self.response(turn, model).body_iterator:
+            frames.append(frame)
+            if frame.startswith("event: agent_step"):
+                payload = json.loads(frame.split("data: ", 1)[1])
+                streamed_events.append(payload)
+                async with self.factory() as reader:
+                    # 客户端收到事件前，对应行应已提交。
+                    saved = await reader.get(ChatRunEvent, uuid.UUID(payload["id"]))
+                    self.assertEqual((saved.sequence, saved.summary), (payload["sequence"], payload["summary"]))
+        body = "".join(frames)
+        self.assertLess(body.index("正在读取今日任务事实"), body.index("今日任务事实已读取"))
+        self.assertLess(body.index("正在读取计划复盘事实"), body.index("计划复盘事实已读取"))
+        self.assertLess(body.index("计划复盘事实已读取"), body.index("event: token"))
+        self.assertNotIn(private_id, body)
+        self.assertNotIn(private_summary, body)
+        self.assertEqual([item["sequence"] for item in streamed_events], list(range(1, 7)))
+        self.assertEqual([(item["stage"], item["status"]) for item in streamed_events], [
+            ("answer", "started"), ("answer", "completed"),
+            ("answer", "started"), ("answer", "completed"),
+            ("answer", "completed"), ("memory", "skipped"),
+        ])
+        for event in (streamed_events[1], streamed_events[3]):
+            self.assertIn("待办 2 项、进行中 1 项、已完成 3 项；成果仅为用户记录", event["summary"])
+            self.assertEqual(event["sources"], [])
+        async with self.factory() as reader:
+            history = await chat_session_messages(
+                turn.session_id, current_user={"user_id": str(self.owner)}, db=reader,
+                before_seq=None, limit=100,
+            )
+            self.assertEqual(history["data"]["items"][1]["events"], streamed_events)
+            self.assertNotIn(private_id, json.dumps(history))
+            self.assertNotIn(private_summary, json.dumps(history, ensure_ascii=False))
+        replay = await self.begin(request_id, message="请查看今天的任务并复盘")
+        replayed = await self.body(self.response(replay, model))
+        self.assertIn('"replayed": true', replayed)
+        self.assertNotIn("event: agent_step", replayed)
+        self.assertEqual(model_calls, [1])
+        self.assertEqual(len((await self.db.scalars(select(ChatRunEvent))).all()), 6)
+
+    async def test_failed_empty_or_ambiguous_task_results_have_truthful_safe_summaries(self):
+        turn = await self.begin(message="请读取计划事实")
+        private_id = str(uuid.uuid4())
+        private_summary = "私密工具错误或用户成果内容"
+        outcomes = [
+            ("read_plan_review", "failed", {"status": "unavailable", "reason": private_summary}, "计划复盘读取未完成"),
+            ("read_today_tasks", "completed", {"status": "no_plan", "reason": private_summary}, "没有进行中的计划"),
+            ("read_plan_review", "completed", {
+                "status": "needs_selection", "plans": [{"id": private_id, "title": private_summary}],
+            }, "已找到多个计划，请选择后继续"),
+            ("read_plan_review", "completed", {"status": "not_found", "reason": private_summary}, "当前用户没有可读取的指定计划"),
+        ]
+
+        async def model(**kwargs):
+            for tool, status, details, _summary in outcomes:
+                await kwargs["on_activity"](tool, "started")
+                await kwargs["on_activity"](tool, status, details)
+            return "done", "需要先确定可读取的计划。", "skipped"
+
+        body = await self.body(self.response(turn, model))
+        rows = (await self.db.scalars(select(ChatRunEvent).where(
+            ChatRunEvent.message_id == turn.assistant_id,
+        ).order_by(ChatRunEvent.sequence))).all()
+        self.assertEqual([row.sequence for row in rows], list(range(1, 11)))
+        for index, (_tool, status, _details, summary) in enumerate(outcomes):
+            row = rows[index * 2 + 1]
+            self.assertEqual((row.stage, row.status, row.summary), ("answer", status, summary))
+            self.assertEqual(row.sources, [])
+            self.assertNotIn("事实已读取", row.summary)
+        self.assertNotIn(private_id, body)
+        self.assertNotIn(private_summary, body)
+
     async def test_provider_failure_saves_partial_without_success_log_then_new_request_can_retry(self):
         turn = await self.begin()
 

@@ -3,7 +3,7 @@
 import json
 import unittest
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -14,11 +14,12 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from api.auth import get_current_user
 from api.db import get_db
-from api.models import LearningPath, PlanReviewConfirmation, Task, TaskProgressEntry, Topic
+from api.models import AgentRun, LearningPath, PlanReviewConfirmation, Task, TaskProgressEntry, Topic
 from api.routers.plan_reviews import router
 from api.routers.tasks import router as task_router
 from api.review_drafts import ReviewProposal, context_digest
 from src.agent.task_tool import read_plan_review
+from src.agent.physical_transport import active_metered_run
 
 
 class PlanReviewContextTests(unittest.IsolatedAsyncioTestCase):
@@ -35,8 +36,11 @@ class PlanReviewContextTests(unittest.IsolatedAsyncioTestCase):
             await conn.exec_driver_sql("CREATE TABLE users (id CHAR(32) PRIMARY KEY)")
             await conn.exec_driver_sql("INSERT INTO users (id) VALUES (?), (?)",
                                        (uuid.UUID(self.owner).hex, uuid.UUID(self.other).hex))
+            for name in ("chat_sessions", "chat_messages"):
+                await conn.exec_driver_sql(f"CREATE TABLE {name} (id CHAR(32) PRIMARY KEY)")
             for table in (LearningPath.__table__, Topic.__table__, Task.__table__,
-                          TaskProgressEntry.__table__, PlanReviewConfirmation.__table__):
+                          TaskProgressEntry.__table__, PlanReviewConfirmation.__table__,
+                          AgentRun.__table__):
                 await conn.run_sync(table.create)
         self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
         async with self.sessions() as db:
@@ -245,6 +249,114 @@ class PlanReviewContextTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.json()["data"]["status"], "needs_clarification")
         self.assertNotIn("draft", response.json()["data"])
 
+    async def test_due_date_preview_and_confirmation_preserve_progress_and_results(self):
+        record_id = uuid.uuid4()
+        async with self.sessions() as db:
+            task = await db.get(Task, self.second_id)
+            task.status = "in_progress"
+            task.due_date = date(2026, 12, 12)
+            db.add(TaskProgressEntry(
+                id=record_id, task_id=self.second_id, owner_id=self.owner,
+                kind="result", summary="已完成两个接口用例，其余仍待补充。",
+                created_at=datetime(2026, 12, 9, 8, tzinfo=UTC),
+            ))
+            await db.commit()
+        before = (await self.get()).json()["data"]
+        proposal = ReviewProposal.model_validate({
+            "summary": "根据本周可投入时间，将测试任务截止日期延后一周。",
+            "changes": [{
+                "task_id": str(self.second_id), "field": "due_date",
+                "before": "2026-12-12", "after": "2026-12-19",
+                "reason": "已有两个用例，本周时间不足，需要延后剩余验证。",
+            }],
+        })
+
+        async def metered(_db, _owner, input_data, generator, *_args):
+            return generator(input_data), uuid.uuid4()
+
+        with patch("api.routers.plan_reviews.generate_metered_plan_draft", metered), \
+             patch("api.routers.plan_reviews.generate_review_proposal", return_value=proposal):
+            async with AsyncClient(transport=ASGITransport(app=self.app),
+                                   base_url="http://test") as client:
+                preview = await client.post(
+                    f"/api/paths/{self.path_id}/review-drafts",
+                    json={"feedback": "本周只有两小时，请将测试截止日期从 2026-12-12 延至 2026-12-19。"},
+                )
+        self.assertEqual(preview.status_code, 200)
+        self.assertEqual(preview.json()["data"]["status"], "draft")
+        draft = preview.json()["data"]["draft"]
+        self.assertEqual(draft["changes"], proposal.model_dump(mode="json")["changes"])
+        self.assertEqual(draft["base_digest"], context_digest(before))
+        self.assertEqual((await self.get()).json()["data"], before)
+        async with self.sessions() as db:
+            self.assertEqual(await db.scalar(select(func.count()).select_from(PlanReviewConfirmation)), 0)
+
+        body = {"confirmation_id": str(uuid.uuid4()), "draft": draft}
+        confirmed = await self.confirm(body)
+        replay = await self.confirm(body)
+        self.assertEqual((confirmed.status_code, replay.status_code), (201, 200))
+        self.assertFalse(confirmed.json()["data"]["replayed"])
+        self.assertTrue(replay.json()["data"]["replayed"])
+        self.assertEqual(replay.json()["data"]["review"], confirmed.json()["data"]["review"])
+        expected = json.loads(json.dumps(before))
+        expected["topics"][0]["tasks"][1]["due_date"] = "2026-12-19"
+        self.assertEqual((await self.get()).json()["data"], expected)
+        self.assertEqual(confirmed.json()["data"]["review"]["plan"], expected)
+        async with self.sessions() as db:
+            task = await db.get(Task, self.second_id)
+            self.assertEqual(task.due_date, date(2026, 12, 19))
+            self.assertEqual(task.status, "in_progress")
+            self.assertIsNone(task.completed_at)
+            self.assertIsNotNone((await db.get(Task, self.first_id)).completed_at)
+            record = await db.get(TaskProgressEntry, record_id)
+            self.assertEqual((record.task_id, record.owner_id, record.kind, record.summary),
+                             (self.second_id, self.owner, "result", "已完成两个接口用例，其余仍待补充。"))
+            self.assertEqual(await db.scalar(select(func.count()).select_from(TaskProgressEntry)), 1)
+            self.assertEqual(await db.scalar(select(func.count()).select_from(PlanReviewConfirmation)), 1)
+
+    async def test_invalid_or_nonstandard_due_dates_never_write_tasks_or_receipts(self):
+        async with self.sessions() as db:
+            task = await db.get(Task, self.second_id)
+            task.due_date = date(2026, 12, 12)
+            await db.commit()
+        before = (await self.get()).json()["data"]
+
+        async def metered(_db, _owner, input_data, generator, *_args):
+            return generator(input_data), uuid.uuid4()
+
+        for invalid_date in ("2026-02-30", "2026-2-3", "20261219", "2026-12-19T00:00:00"):
+            with self.subTest(due_date=invalid_date):
+                proposal = ReviewProposal.model_validate({
+                    "summary": "仅调整测试任务截止日期，保留现有进度记录。",
+                    "changes": [{
+                        "task_id": str(self.second_id), "field": "due_date",
+                        "before": "2026-12-12", "after": invalid_date,
+                        "reason": "根据用户反馈调整测试任务的截止日期。",
+                    }],
+                })
+                with patch("api.routers.plan_reviews.generate_metered_plan_draft", metered), \
+                     patch("api.routers.plan_reviews.generate_review_proposal", return_value=proposal):
+                    async with AsyncClient(transport=ASGITransport(app=self.app),
+                                           base_url="http://test") as client:
+                        preview = await client.post(
+                            f"/api/paths/{self.path_id}/review-drafts",
+                            json={"feedback": "本周时间不足，请调整测试任务截止日期。"},
+                        )
+                self.assertEqual(preview.status_code, 502)
+                # 直接提交草稿也必须重新校验，不能依赖预览接口曾验证过。
+                rejected = await self.confirm({
+                    "confirmation_id": str(uuid.uuid4()), "draft": {
+                        "path_id": str(self.path_id), "base_digest": context_digest(before),
+                        "feedback": "本周时间不足，请调整测试任务截止日期。",
+                        **proposal.model_dump(mode="json"),
+                    },
+                })
+                self.assertEqual(rejected.status_code, 409)
+                self.assertEqual((await self.get()).json()["data"], before)
+                async with self.sessions() as db:
+                    self.assertEqual((await db.get(Task, self.second_id)).due_date, date(2026, 12, 12))
+                    self.assertEqual(await db.scalar(select(func.count()).select_from(PlanReviewConfirmation)), 0)
+
     async def test_review_draft_requires_feedback_and_owner_before_model(self):
         async with AsyncClient(transport=ASGITransport(app=self.app),
                                base_url="http://test") as client:
@@ -259,6 +371,64 @@ class PlanReviewContextTests(unittest.IsolatedAsyncioTestCase):
                 )
             self.assertEqual(forbidden.status_code, 403)
             model.assert_not_called()
+
+    async def test_review_headers_identify_real_runs_for_draft_clarification_and_failure(self):
+        observed = []
+        proposal = ReviewProposal.model_validate({
+            "summary": "根据实际进展，补充测试任务的完成标准。",
+            "changes": [{
+                "task_id": str(self.second_id), "field": "title",
+                "before": "编写测试", "after": "编写接口集成测试",
+                "reason": "用户希望验证实际接口请求的行为。",
+            }],
+        })
+
+        def generate(_request):
+            observed.append(active_metered_run.get().run_id)
+            return proposal
+
+        async with AsyncClient(transport=ASGITransport(app=self.app),
+                               base_url="http://test") as client:
+            with patch("api.routers.plan_reviews.generate_review_proposal", side_effect=generate):
+                draft = await client.post(
+                    f"/api/paths/{self.path_id}/review-drafts",
+                    json={"feedback": "请把测试任务明确为接口集成测试。"},
+                )
+            self.assertEqual(draft.status_code, 200)
+            self.assertEqual(draft.headers["X-Run-ID"], str(observed[-1]))
+            proposal = ReviewProposal(summary="请补充延期原因以及下一周能投入的小时数。", changes=[])
+            with patch("api.routers.plan_reviews.generate_review_proposal", side_effect=generate):
+                clarification = await client.post(
+                    f"/api/paths/{self.path_id}/review-drafts",
+                    json={"feedback": "进度变慢了，请帮我复盘一下。"},
+                )
+            self.assertEqual(clarification.json()["data"]["status"], "needs_clarification")
+            self.assertEqual(clarification.headers["X-Run-ID"], str(observed[-1]))
+            # 使用契约有效但业务无变化的模型建议触发生成后的服务端校验错误。
+            proposal = ReviewProposal.model_validate({
+                "summary": "请核对测试任务是否需要调整以及具体调整范围。",
+                "changes": [{
+                    "task_id": str(self.second_id), "field": "title", "before": "编写测试",
+                    "after": "编写测试", "reason": "这项建议没有任何实际变化。",
+                }],
+            })
+            with patch("api.routers.plan_reviews.generate_review_proposal", side_effect=generate):
+                failed = await client.post(
+                    f"/api/paths/{self.path_id}/review-drafts",
+                    json={"feedback": "请检查测试任务是否需要调整。"},
+                )
+            self.assertEqual(failed.status_code, 502)
+            self.assertEqual(failed.headers["X-Run-ID"], str(observed[-1]))
+            invalid = await client.post(
+                f"/api/paths/{self.path_id}/review-drafts", json={"feedback": "短"},
+            )
+            self.assertEqual(invalid.status_code, 422)
+            self.assertNotIn("X-Run-ID", invalid.headers)
+        async with self.sessions() as db:
+            runs = (await db.scalars(select(AgentRun).order_by(AgentRun.created_at, AgentRun.id))).all()
+            self.assertEqual(len(runs), 3)
+            self.assertEqual({run.id for run in runs}, set(observed))
+            self.assertEqual(sorted(run.status for run in runs), ["failed", "succeeded", "succeeded"])
 
     async def test_confirmation_is_atomic_replayable_and_queryable(self):
         body = await self.confirmation_body()

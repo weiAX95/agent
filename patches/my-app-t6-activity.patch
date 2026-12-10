@@ -1,0 +1,21 @@
+diff --git a/src/components/ExecutionTimeline.tsx b/src/components/ExecutionTimeline.tsx
+--- a/src/components/ExecutionTimeline.tsx
++++ b/src/components/ExecutionTimeline.tsx
+@@ -13,7 +13,7 @@
+ function stepLabel(event: RunEvent) {
+   if (event.stage === 'research') return '资料检索';
+   if (event.stage === 'memory') return '记忆处理';
+-  return event.status === 'started' ? '思路摘要' : '回答生成';
++  return '执行摘要';
+ }
+
+ function elapsedLabel(seconds: number) {
+@@ -97,7 +97,7 @@
+         )}
+         {events.some(event => event.stage === 'answer' && event.status === 'started') && (
+           <p className="mt-2 flex items-center gap-1 border-t border-white/10 pt-2 text-[11px] text-slate-500">
+-            <Sparkles className="h-3 w-3 shrink-0" aria-hidden />思路为可见摘要，不是模型内部逐字推理。
++            <Sparkles className="h-3 w-3 shrink-0" aria-hidden />以上为动作与依据摘要，不是模型内部逐字推理。
+           </p>
+         )}
+       </div>

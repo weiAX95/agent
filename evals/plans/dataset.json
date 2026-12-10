@@ -1,0 +1,442 @@
+{
+  "schema_version": 1,
+  "fixture_source": "fictional",
+  "cases": [
+    {
+      "case_id": "PL-01",
+      "title": "零基础 Python 文件整理工具",
+      "request": {
+        "goal": "从零学习 Python，做一个按扩展名整理测试目录的命令行工具；先预览移动清单，再由使用者确认执行，提交源码和运行示例。",
+        "weeks": 4,
+        "hours_per_week": 5,
+        "background": "没有编程经验，会创建文件夹和使用文本编辑器。仅使用自己新建的测试文件。"
+      },
+      "follow_up": null,
+      "action": "confirm",
+      "edit_title": null,
+      "tags": ["python", "beginner", "cli", "safe-file-operations", "complete-constraints", "confirm"],
+      "review_rubric": {
+        "goal_fit": "检查任务是否从 Python 基础逐步走向文件整理工具，并包含预览和确认操作。",
+        "time_feasibility": "按四周、每周五小时和零基础评估范围，避免同时要求图形界面、云部署或复杂插件系统。",
+        "task_specificity": "任务应指向读取测试目录、分类、预览、执行等具体行为，能区分学习步骤和实现步骤。",
+        "deliverable": "产出应包括可运行脚本、虚构测试文件及运行示例，不能只有课程观看记录。",
+        "done_criteria": "标准应可用测试目录验证分类、预览不移动文件及确认后执行，缺少验证依据时说明。"
+      }
+    },
+    {
+      "case_id": "PL-02",
+      "title": "FastAPI 图书接口",
+      "request": {
+        "goal": "学习 FastAPI，完成一个本地图书清单 API，支持新增、查询、修改和删除，用 SQLite 持久化，提供自动化测试及启动说明。",
+        "weeks": 3,
+        "hours_per_week": 8,
+        "background": "会 Python 函数、类和 pytest，尚未写过 Web API。数据全部虚构，不做登录和公网部署。"
+      },
+      "follow_up": null,
+      "action": "confirm",
+      "edit_title": "完成 FastAPI 图书接口与测试",
+      "tags": ["fastapi", "python-intermediate", "api", "sqlite", "complete-constraints", "edit", "confirm"],
+      "review_rubric": {
+        "goal_fit": "检查计划是否围绕图书 CRUD、SQLite 持久化、测试和启动文档展开。",
+        "time_feasibility": "按三周、每周八小时和已有 Python 基础评估，不应将鉴权、微服务或线上运维作为必做项。",
+        "task_specificity": "任务应能对应接口定义、数据验证、数据库读写和测试编写，避免把整个项目合成一项泛化任务。",
+        "deliverable": "应能识别源码、测试代码、数据库结构和启动说明这些实际产物。",
+        "done_criteria": "标准应可通过接口响应、重启后数据保留和 CRUD 测试核对，不能只写理解 FastAPI。"
+      }
+    },
+    {
+      "case_id": "PL-03",
+      "title": "React 本地读书笔记",
+      "request": {
+        "goal": "学习 React，制作一个仅在浏览器本地保存的读书笔记页面，支持新建、编辑、删除和关键词过滤，交付源码及桌面和手机截图。",
+        "weeks": 4,
+        "hours_per_week": 6,
+        "background": "会 HTML、CSS 和基础 JavaScript，不熟悉组件、状态和表单；不接后端，不要求多人同步。"
+      },
+      "follow_up": null,
+      "action": "confirm",
+      "edit_title": null,
+      "tags": ["react", "frontend-beginner", "local-storage", "responsive", "complete-constraints", "confirm"],
+      "review_rubric": {
+        "goal_fit": "检查组件、状态和表单学习是否服务于本地笔记的增删改查与过滤功能。",
+        "time_feasibility": "按四周、每周六小时评估，不能把服务器、账号系统或实时协作加入必做范围。",
+        "task_specificity": "任务应区分笔记列表、编辑表单、过滤和本地存储等可独立操作的部分。",
+        "deliverable": "应有能运行的页面源码和两种视口的操作截图，而非只有概念笔记。",
+        "done_criteria": "检查是否能实际创建和修改笔记、刷新后保留内容，并在手机宽度下完成操作。"
+      }
+    },
+    {
+      "case_id": "PL-04",
+      "title": "SQLite 销量报表查询",
+      "request": {
+        "goal": "学习 SQL，用虚构的书店订单数据写出按月份、书籍和顾客分组的销量报表，交付建表脚本、查询和结果说明。",
+        "hours_per_week": 4,
+        "background": "会用电子表格筛选和求和，没有 SQL 经验。使用本地 SQLite，不处理真实顾客信息。"
+      },
+      "follow_up": {
+        "goal": "学习 SQL，用虚构的书店订单数据写出按月份、书籍和顾客分组的销量报表，交付建表脚本、查询和结果说明。",
+        "weeks": 3,
+        "hours_per_week": 4,
+        "background": "会用电子表格筛选和求和，没有 SQL 经验。使用本地 SQLite，不处理真实顾客信息。"
+      },
+      "action": "confirm",
+      "edit_title": null,
+      "tags": ["sql", "beginner", "reporting", "missing-weeks", "clarification", "confirm"],
+      "review_rubric": {
+        "goal_fit": "补充周期后的计划应覆盖建表、虚构数据、分组聚合和报表解释。",
+        "time_feasibility": "按三周、每周四小时和零 SQL 基础评估，优先基础查询而非复杂数据库运维。",
+        "task_specificity": "任务应写明表、关联或分组维度，不能仅罗列 SELECT、JOIN 等术语。",
+        "deliverable": "应有可重复运行的 SQL 文件、虚构数据和查询结果。",
+        "done_criteria": "标准应允许用一组小数据手算结果并与查询输出比较，明确如何判断报表正确。"
+      }
+    },
+    {
+      "case_id": "PL-05",
+      "title": "Git 分支与冲突练习",
+      "request": {
+        "goal": "学习 Git，在一次性练习仓库中完成分支开发、合并冲突解决和撤销错误提交，交付保留提交记录的练习仓库及操作说明。",
+        "weeks": 2,
+        "hours_per_week": 3,
+        "background": "只用过 git add 和 git commit，尚不理解分支。练习只用虚构文本文件，不操作现有工作项目。"
+      },
+      "follow_up": null,
+      "action": "confirm",
+      "edit_title": null,
+      "tags": ["git", "beginner", "version-control", "short-budget", "complete-constraints", "confirm"],
+      "review_rubric": {
+        "goal_fit": "任务应落实到练习仓库中的分支、冲突和撤销场景。",
+        "time_feasibility": "按总计六小时评估，不应附加复杂 CI、发布流程或 Git 内部对象研究。",
+        "task_specificity": "应说明制造什么冲突、如何解决以及验证哪次撤销，而非泛泛练习 Git 命令。",
+        "deliverable": "产出应包含可检查的提交图和简短操作记录。",
+        "done_criteria": "应能通过提交历史、合并后的文件内容及工作区状态核对结果。"
+      }
+    },
+    {
+      "case_id": "PL-06",
+      "title": "Python 异步并发入门实验",
+      "request": {
+        "goal": "学习 Python asyncio，用本地模拟等待任务比较串行和并发执行，增加并发上限与超时处理，交付脚本、测试和计时记录。",
+        "weeks": 2,
+        "hours_per_week": 6,
+        "background": "熟悉 Python 同步代码、异常和 pytest，没写过 async。使用模拟任务，不批量访问外部网站。"
+      },
+      "follow_up": null,
+      "action": "cancel",
+      "edit_title": null,
+      "tags": ["asyncio", "python-intermediate", "concurrency", "measurement", "complete-constraints", "cancel"],
+      "review_rubric": {
+        "goal_fit": "计划应围绕协程执行、并发限制、超时和对比实验展开。",
+        "time_feasibility": "按两周、每周六小时评估，可用小型本地实验完成，不应扩展为分布式任务系统。",
+        "task_specificity": "每项实验应说明输入任务、执行方式和观察指标。",
+        "deliverable": "应有可运行代码、测试及串行和并发的计时记录。",
+        "done_criteria": "检查并发上限和超时是否有明确可测标准；取消操作的写入正确性由自动流程另验。"
+      }
+    },
+    {
+      "case_id": "PL-07",
+      "title": "Docker 本地双服务练习",
+      "request": {
+        "goal": "学习 Docker，为一个现成的本地演示 Web 应用编写 Dockerfile 和 Compose 配置，连接一次性 PostgreSQL，交付可重复启动的配置和数据保留验证记录。",
+        "weeks": 3,
+        "hours_per_week": 5,
+        "background": "会运行 Python Web 项目和基本终端命令，应用源码由练习材料提供；不做公网发布或 Kubernetes。"
+      },
+      "follow_up": null,
+      "action": "confirm",
+      "edit_title": null,
+      "tags": ["docker", "beginner", "compose", "local-deployment", "complete-constraints", "confirm"],
+      "review_rubric": {
+        "goal_fit": "任务应覆盖应用镜像、Compose 网络、测试数据库连接和数据卷。",
+        "time_feasibility": "按三周、每周五小时和现成应用评估，避免把应用从零开发或集群运维作为前置要求。",
+        "task_specificity": "任务应对应构建、启动、连接和重建容器等具体动作。",
+        "deliverable": "应有 Dockerfile、Compose 文件、启动步骤及虚构数据验证记录。",
+        "done_criteria": "应可从未启动的环境按说明启动服务，并核对重建容器后的数据保留行为。"
+      }
+    },
+    {
+      "case_id": "PL-08",
+      "title": "pytest 测试实践",
+      "request": {
+        "goal": "学习 pytest，为一个已有的购物清单纯 Python 模块补充正常、边界和错误输入测试，使用 fixture 和参数化，交付测试代码和失败定位示例。",
+        "weeks": 4,
+        "hours_per_week": 5,
+        "background": "会 Python 函数和异常，只有手工测试经验。练习模块没有支付或外部服务，测试应关注行为而非只追求覆盖率。"
+      },
+      "follow_up": null,
+      "action": "confirm",
+      "edit_title": "建立购物清单模块的行为测试",
+      "tags": ["pytest", "python-intermediate", "testing", "edge-cases", "complete-constraints", "edit", "confirm"],
+      "review_rubric": {
+        "goal_fit": "任务应包含理解模块行为、设计用例、fixture、参数化和失败分析。",
+        "time_feasibility": "按四周、每周五小时评估，范围应保持在已有小模块内。",
+        "task_specificity": "应能识别正常、空输入、重复项和无效输入等具体测试工作。",
+        "deliverable": "应产出可运行的测试文件以及一个展示缺陷定位过程的记录。",
+        "done_criteria": "应以行为断言、测试运行和能发现故意引入的缺陷来核对，不能只写覆盖率达标。"
+      }
+    },
+    {
+      "case_id": "PL-09",
+      "title": "无障碍活动介绍页面",
+      "request": {
+        "goal": "学习网页无障碍基础，制作一个虚构读书活动介绍页，包含日程、报名意向表单和输入错误提示，交付源码与键盘操作检查记录。",
+        "weeks": 4,
+        "hours_per_week": 4,
+        "background": "会基本 HTML 和 CSS，尚未系统学习标签、焦点与对比度；表单只在本地演示，不收集真实信息。"
+      },
+      "follow_up": null,
+      "action": "cancel",
+      "edit_title": null,
+      "tags": ["html-css", "accessibility", "frontend-beginner", "keyboard", "complete-constraints", "cancel"],
+      "review_rubric": {
+        "goal_fit": "计划应服务于介绍页、表单标签、错误提示和键盘操作。",
+        "time_feasibility": "按四周、每周四小时评估，不应附加后端报名系统或完整认证审计。",
+        "task_specificity": "任务应指向语义结构、焦点顺序、表单提示等能逐项检查的行为。",
+        "deliverable": "应有本地页面、样式和实际操作的检查记录。",
+        "done_criteria": "应包含键盘可完成表单、标签可识别、错误可定位等标准，不应仅写页面美观。"
+      }
+    },
+    {
+      "case_id": "PL-10",
+      "title": "LangGraph 资料整理工作流",
+      "request": {
+        "goal": "学习 LangGraph，制作一个输入本地短文后生成提纲、检查缺失要点并允许人工修改的工作流演示，交付代码、流程图和固定样例运行记录。",
+        "weeks": 6,
+        "hours_per_week": 6,
+        "background": "熟悉 Python 和基础模型调用，没用过图工作流。资料是虚构短文；先用固定响应测试状态流转，再验证真实模型输出，不调用发送邮件等外部写入工具。"
+      },
+      "follow_up": null,
+      "action": "confirm",
+      "edit_title": null,
+      "tags": ["langgraph", "agent-intermediate", "workflow", "human-review", "complete-constraints", "confirm"],
+      "review_rubric": {
+        "goal_fit": "计划应围绕状态、节点、提纲生成、检查和人工修改的流转，不应变成通用工具市场。",
+        "time_feasibility": "按六周、每周六小时和已有模型调用基础评估，包含逐步实现与验证的空间。",
+        "task_specificity": "每项任务应指明要实现或验证的节点、状态或分支。",
+        "deliverable": "应有工作流代码、流程图及固定输入的执行记录。",
+        "done_criteria": "标准应区分状态流转正确与内容质量正确，并能核对人工修改是否被后续节点使用。"
+      }
+    },
+    {
+      "case_id": "PL-11",
+      "title": "Markdown 检索效果实验",
+      "request": {
+        "goal": "学习 RAG 检索评估，对一组虚构 Markdown 操作说明建立十道固定问题，比较两种分块大小的检索证据覆盖和无答案误召回，交付数据集、脚本和对比报告。",
+        "weeks": 4,
+        "hours_per_week": 6,
+        "background": "会 Python，做过一个简单向量检索示例。只使用本地练习资料，不收集私有文档；不训练嵌入模型。"
+      },
+      "follow_up": null,
+      "action": "confirm",
+      "edit_title": null,
+      "tags": ["rag", "intermediate", "retrieval-evaluation", "fixed-dataset", "complete-constraints", "confirm"],
+      "review_rubric": {
+        "goal_fit": "任务应包含虚构资料、固定问题、证据标注、两种分块配置和同题比较。",
+        "time_feasibility": "按四周、每周六小时评估，避免扩展到大规模训练、全自动评审或生产检索集群。",
+        "task_specificity": "应具体说明如何构造有答案与无答案问题、如何运行和比较检索。",
+        "deliverable": "应有可复用数据集、两种配置的运行脚本及有实际数据的报告模板或报告任务。",
+        "done_criteria": "标准应要求使用同题同资料记录命中证据、误召回和配置版本，不能以调用成功代替效果验证。"
+      }
+    },
+    {
+      "case_id": "PL-12",
+      "title": "pandas 虚构活动数据清洗",
+      "request": {
+        "goal": "",
+        "weeks": 3,
+        "hours_per_week": 5,
+        "background": "会 Python 列表、字典和读取 CSV，没使用过 pandas；想做一个本地小项目，数据全部虚构。"
+      },
+      "follow_up": {
+        "goal": "学习 pandas，清洗一份虚构活动报名 CSV，处理重复、缺失和日期格式，再按活动统计人数，交付清洗脚本、示例数据及结果说明。",
+        "weeks": 3,
+        "hours_per_week": 5,
+        "background": "会 Python 列表、字典和读取 CSV，没使用过 pandas；项目只使用虚构报名数据。"
+      },
+      "action": "confirm",
+      "edit_title": "完成虚构活动数据清洗与统计",
+      "tags": ["pandas", "data-beginner", "csv", "missing-goal", "clarification", "edit", "confirm"],
+      "review_rubric": {
+        "goal_fit": "补充目标后应聚焦重复、缺失、日期和人数统计，不能根据空目标自行假设分析领域。",
+        "time_feasibility": "按三周、每周五小时和已有 Python 基础评估，不要求机器学习或仪表盘平台。",
+        "task_specificity": "任务应对应具体清洗规则与统计维度，并说明如何保留或记录异常数据。",
+        "deliverable": "应有虚构输入 CSV、清洗脚本、输出结果及处理规则说明。",
+        "done_criteria": "应能用带已知重复和缺失项的小数据集核对行数、格式及统计结果。"
+      }
+    },
+    {
+      "case_id": "PL-13",
+      "title": "TypeScript 改造浏览器计算器",
+      "request": {
+        "goal": "学习 TypeScript，把一个现有的纯 JavaScript 单位换算小页面迁移为 TypeScript，为输入、换算结果和错误状态定义类型，交付可构建源码及测试。",
+        "weeks": 3,
+        "hours_per_week": 5,
+        "background": "熟悉 JavaScript 函数、模块和 DOM，不熟悉静态类型。只做长度和温度等普通单位换算，不接外部 API。"
+      },
+      "follow_up": null,
+      "action": "confirm",
+      "edit_title": null,
+      "tags": ["typescript", "frontend-intermediate", "migration", "type-checking", "complete-constraints", "confirm"],
+      "review_rubric": {
+        "goal_fit": "任务应把类型学习与已有换算页面迁移结合，覆盖输入、结果和错误分支。",
+        "time_feasibility": "按三周、每周五小时评估，不应要求同时更换前端框架或重建整个应用。",
+        "task_specificity": "应明确拆分类型定义、函数迁移、DOM 输入处理和检查步骤。",
+        "deliverable": "应有迁移后的源码、构建配置和代表性测试。",
+        "done_criteria": "标准应能通过类型检查、有效输入结果及无效输入提示核对，避免只要求消除报错而大量使用 any。"
+      }
+    },
+    {
+      "case_id": "PL-14",
+      "title": "SQLite 查询索引实验",
+      "request": {
+        "goal": "学习 SQLite 索引，在一次性虚构图书数据上比较同一查询建索引前后的执行计划和耗时，交付数据生成脚本、查询和实验记录。",
+        "weeks": 2,
+        "hours_per_week": 4,
+        "background": "会建表、SELECT 和 JOIN，没有做过查询性能实验；不修改任何现有业务数据库，也不预设索引一定更快。"
+      },
+      "follow_up": null,
+      "action": "cancel",
+      "edit_title": null,
+      "tags": ["sqlite", "intermediate", "performance", "experiment", "complete-constraints", "cancel"],
+      "review_rubric": {
+        "goal_fit": "计划应聚焦相同查询的索引前后执行计划和计时对比。",
+        "time_feasibility": "按总计八小时评估，实验应保持小规模，不扩展为数据库集群调优。",
+        "task_specificity": "应说明生成数据、选定查询、查看执行计划和重复测量这些具体步骤。",
+        "deliverable": "应有可重建的数据、SQL 及原始计时和执行计划记录。",
+        "done_criteria": "应以可重复实验和诚实解释结果验收，不将预设加速倍数作为唯一成功标准。"
+      }
+    },
+    {
+      "case_id": "PL-15",
+      "title": "Linux Shell 测试日志汇总",
+      "request": {
+        "goal": "学习 Linux Shell，对虚构应用日志按级别和日期汇总，生成一份文本报告，交付脚本、样例日志和使用说明。",
+        "weeks": 3,
+        "background": "会在终端切换目录和查看文件，没有写过 Shell 脚本。练习目录与现有项目分开，不使用管理员权限。"
+      },
+      "follow_up": {
+        "goal": "学习 Linux Shell，对虚构应用日志按级别和日期汇总，生成一份文本报告，交付脚本、样例日志和使用说明。",
+        "weeks": 3,
+        "hours_per_week": 4,
+        "background": "会在终端切换目录和查看文件，没有写过 Shell 脚本。练习目录与现有项目分开，不使用管理员权限。"
+      },
+      "action": "confirm",
+      "edit_title": null,
+      "tags": ["shell", "beginner", "text-processing", "missing-hours", "clarification", "confirm"],
+      "review_rubric": {
+        "goal_fit": "补充时间预算后应围绕日志筛选、分组计数和报告输出安排任务。",
+        "time_feasibility": "按三周、每周四小时和初学脚本的背景评估，避免要求复杂守护进程或线上监控。",
+        "task_specificity": "任务应说明处理的日志格式、日期与级别，以及参数和错误情况。",
+        "deliverable": "应有脚本、虚构日志、生成的报告示例和运行说明。",
+        "done_criteria": "应能用计数已知的小日志核对输出，并验证空文件和不存在文件的处理。"
+      }
+    },
+    {
+      "case_id": "PL-16",
+      "title": "SVG 技术示意图入门",
+      "request": {
+        "goal": "学习 SVG，画一个浏览器请求到本地 API 再到数据库的三段流程示意图，加入清晰标签和箭头，交付可编辑 SVG、导出图及一段结构说明。",
+        "weeks": 2,
+        "hours_per_week": 3,
+        "background": "会基础 HTML，不会专业绘图工具。只做一张静态示意图，不做动画或复杂交互。"
+      },
+      "follow_up": null,
+      "action": "confirm",
+      "edit_title": null,
+      "tags": ["svg", "beginner", "technical-visualization", "short-budget", "complete-constraints", "confirm"],
+      "review_rubric": {
+        "goal_fit": "计划应把 SVG 形状、文字和连线学习落实到指定三段流程图。",
+        "time_feasibility": "按总计六小时评估，静态图范围合理，不应要求动画系统或完整设计工具。",
+        "task_specificity": "应有布局、节点、箭头、标签和导出这些明确工作。",
+        "deliverable": "应有可编辑 SVG、导出图片及结构说明，不能只有工具教程清单。",
+        "done_criteria": "应能在浏览器打开、读清标签并确认箭头方向与流程一致。"
+      }
+    },
+    {
+      "case_id": "PL-17",
+      "title": "英文技术文档阅读练习",
+      "request": {
+        "goal": "提升英文技术文档阅读能力，以三篇公开 Python 标准库说明为材料，完成术语表、中文摘要和按说明运行的小示例，交付学习记录与示例代码。",
+        "weeks": 4,
+        "hours_per_week": 3,
+        "background": "掌握基础 Python，英文能读简单句但阅读文档较慢。重点是理解和实践，不要求翻译整篇文档或通过语言考试。"
+      },
+      "follow_up": null,
+      "action": "confirm",
+      "edit_title": null,
+      "tags": ["technical-english", "reading-beginner", "documentation", "learning-evidence", "complete-constraints", "confirm"],
+      "review_rubric": {
+        "goal_fit": "任务应结合术语理解、文档摘要和代码验证，而不是只安排词汇背诵。",
+        "time_feasibility": "按四周、每周三小时和当前英文水平评估，三篇材料应适度选择，不能要求整本手册。",
+        "task_specificity": "应说明每次阅读留下哪些问题、摘要和可运行例子。",
+        "deliverable": "应有术语表、三篇摘要、示例代码与材料出处记录。",
+        "done_criteria": "应通过摘要与原文对应、示例能够运行以及能解释参数含义核对理解。"
+      }
+    },
+    {
+      "case_id": "PL-18",
+      "title": "HTTP 请求响应本地实验",
+      "request": {
+        "goal": "学习 HTTP 请求与响应，用 Python 标准库启动一个本地演示服务，通过 curl 观察方法、状态码、请求头和响应体，交付服务代码及实验手册。",
+        "weeks": 3,
+        "hours_per_week": 5,
+        "background": "会 Python 基本语法和终端命令，对网络协议不了解。只访问回环地址，不扫描外部服务，不实现生产 Web 服务器。"
+      },
+      "follow_up": null,
+      "action": "confirm",
+      "edit_title": "完成 HTTP 本地请求响应实验",
+      "tags": ["http", "networking-beginner", "python", "local-experiment", "complete-constraints", "edit", "confirm"],
+      "review_rubric": {
+        "goal_fit": "计划应以本地服务和 curl 实验解释方法、状态码、头和响应体。",
+        "time_feasibility": "按三周、每周五小时评估，不应扩展到自行实现 TCP 栈或生产级代理。",
+        "task_specificity": "任务应列明要观察的请求场景及记录内容，避免仅要求了解网络协议。",
+        "deliverable": "应有服务脚本、可复制 curl 命令及对应响应记录。",
+        "done_criteria": "应能启动服务并重现成功、资源不存在和无效输入等场景，核对状态码与响应内容。"
+      }
+    },
+    {
+      "case_id": "PL-19",
+      "title": "Markdown 项目使用手册",
+      "request": {
+        "goal": "学习编写清楚的技术文档，为一个虚构命令行待办工具写 Markdown 使用手册，包含安装、三个操作示例和排错，交付文档及按文档复跑的检查记录。",
+        "background": "会运行命令行工具但没写过完整文档；工具由练习材料提供，不需要重新实现软件。"
+      },
+      "follow_up": {
+        "goal": "学习编写清楚的技术文档，为一个虚构命令行待办工具写 Markdown 使用手册，包含安装、三个操作示例和排错，交付文档及按文档复跑的检查记录。",
+        "weeks": 2,
+        "hours_per_week": 3,
+        "background": "会运行命令行工具但没写过完整文档；工具由练习材料提供，不需要重新实现软件。"
+      },
+      "action": "confirm",
+      "edit_title": null,
+      "tags": ["technical-writing", "beginner", "markdown", "missing-weeks", "missing-hours", "clarification", "confirm"],
+      "review_rubric": {
+        "goal_fit": "补充约束后应围绕读者、安装、操作示例和排错安排写作与复跑任务。",
+        "time_feasibility": "按两周、每周三小时评估，不应要求开发新工具或维护大型文档网站。",
+        "task_specificity": "任务应有可检查章节与命令复跑步骤，不能只安排提高写作水平。",
+        "deliverable": "应有 Markdown 手册、三组操作示例及检查记录。",
+        "done_criteria": "应按手册从头完成安装和示例，发现缺失步骤后记录并修订，不能以字数作为唯一标准。"
+      }
+    },
+    {
+      "case_id": "PL-20",
+      "title": "网格最短路径算法练习",
+      "request": {
+        "goal": "学习队列和广度优先搜索，写一个在小型字符网格中寻找最短路径的 Python 程序，交付代码、路径输出和覆盖有解无解情况的测试。",
+        "weeks": 4,
+        "hours_per_week": 5,
+        "background": "熟悉 Python 循环、列表和函数，没系统学过图算法。输入来自固定的小网格，不做地图服务或三维游戏。"
+      },
+      "follow_up": null,
+      "action": "cancel",
+      "edit_title": null,
+      "tags": ["algorithms", "beginner", "bfs", "testing", "complete-constraints", "cancel"],
+      "review_rubric": {
+        "goal_fit": "任务应从队列和遍历推进到网格最短路径及路径重建。",
+        "time_feasibility": "按四周、每周五小时和初学算法背景评估，不应增加复杂寻路引擎或多种高级算法。",
+        "task_specificity": "应拆出网格表示、邻居生成、访问记录、搜索和路径输出等具体任务。",
+        "deliverable": "应有程序、固定网格样例、路径输出及测试代码。",
+        "done_criteria": "标准应能用已知最短长度的小网格、无解网格和起终点边界用例核对结果。"
+      }
+    }
+  ]
+}
