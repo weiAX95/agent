@@ -48,7 +48,11 @@ python -m tools.unified_eval compare --baseline output/unified/baseline.json --c
 
 已审核的真实反馈继续由 `tools.feedback_loop score` 独立打分。若有它生成的评分 JSON，可在统一 `report` 命令后追加 `--feedback-score output/current-feedback-score.json`；报告仅导入该反馈数据集的版本、通过/失败数量及代码/模型标签，与虚构样本和 RAG 指标分开呈现。反馈评分的原始观察文件仍只保留在 `output/`。
 
-CI 的 `unified-evaluation.yml` 每次推送只生成并上传合成检查报告，允许评测任务失败，不以评测分数阻止合并。原有离线单元测试工作流保持原规则。生产服务、真实模型、费用、p95、token、语义质量和长期稳定性仍需独立采集；首版不宣称已建立这些基线。
+CI 的 [`unified-evaluation.yml`](../.github/workflows/unified-evaluation.yml) 在 push 和 pull request 时运行记忆可选依赖边界测试、统一评估测试及 `validate`、`run`、`report`，并上传合成检查报告。该任务不再设置 `continue-on-error`，命令失败会使 job 失败；报告上传仍使用 `if: always()`。工作流不连接真实模型或 Milvus，纯组件导入不应加载这些可选资源。
+
+CI 成功不能把 24 条 `not_run` 或人工 `unreviewed` 变成质量通过；原有 24 条 RAG 检索仍独立运行。真实计划流程与用量已由 [20 个学习目标评估](plan_evaluation_t7.md) 另行采集，不并入本组件通过数；完整人工质量、确认价格、标准部署与长期稳定性仍待验证。完整 CI 命令与依赖以两个工作流文件为准。
+
+[同版本 PostgreSQL 恢复演练](postgres_restore_drill_20261211.md) 另验证了计划/计量快照的表数据、API 读取、确认重放及用户隔离，没有新增模型调用；它不改变本组件集的通过、未运行或未评审数量。该快照的聊天/checkpoint/预算/知识数据为空，Milvus Lite 为新建空实例，不能据此宣称这些数据或全栈恢复已验收，也不标记 T8 完成。
 
 ## 本次修改位置与理由
 
@@ -57,5 +61,5 @@ CI 的 `unified-evaluation.yml` 每次推送只生成并上传合成检查报告
 | `evals/unified/` | 版本清单引用原 RAG 集；80 条虚构场景与可追溯夹具分开保存 | `validate` 核对 104 个唯一 ID、固定数量、摘要、预期字段和夹具引用 |
 | `tools/unified_eval.py` | 执行确定性的真实组件/API 边界，未接入的场景标为未运行；生成分域报告与同版本对比 | `tests/test_unified_eval.py` 与 CLI 重复运行 |
 | `tools/feedback_loop.py` | 反馈运行器先创建 `/api/sessions`，再调用当前 `/api/chat` 契约 | `tests/test_feedback_loop.py` |
-| `.github/workflows/unified-evaluation.yml` | 只生成报告并上传，不改变现有测试门槛 | 工作流执行 `validate`、`run`、`report` |
+| `.github/workflows/unified-evaluation.yml` | 执行离线回归并生成报告，命令失败不再被忽略 | 记忆依赖边界与统一评估测试，以及 `validate`、`run`、`report` |
 | `docs/feedback_regression.md`、`docs/TODO.md`、`README.md` | 同步当前接口、覆盖边界和剩余待办 | 文档链接与命令核对 |
