@@ -1,10 +1,10 @@
 # LLM Agent
 
-[简体中文](README.md) · [Project progress (Chinese)](docs/TODO.md)
+[简体中文](README.md) · [Documentation](docs/index.md) · [Project progress (Chinese)](tasks/plan.md)
 
 An experimental chat agent built with FastAPI and LangChain / LangGraph, exploring streaming responses, PostgreSQL conversation recovery, and long-term memory with Milvus.
 
-> **Status: experimental.** Offline regression tests and partial integration verification are documented. End-to-end integration of real models, Milvus, and the complete chat API remains unfinished. This is not a ready-to-deploy public service.
+> **Status: experimental.** Isolated API/model/PostgreSQL/Milvus Lite checks and a same-version PostgreSQL plan/usage snapshot restore drill are documented. Standalone Milvus, full-stack data recovery, standard deployment from a clean environment, and sustained personal use remain unverified. This is not a ready-to-deploy public service.
 
 ## Problems explored
 
@@ -12,13 +12,13 @@ An experimental chat agent built with FastAPI and LangChain / LangGraph, explori
 | --- | --- |
 | Recover context after a restart | PostgreSQL checkpoints |
 | Separate users and conversations | Stable composite conversation identities |
-| Concurrent requests in one conversation | PostgreSQL transaction-level advisory locks |
+| Concurrent requests in one conversation | PostgreSQL session-level advisory locks; conflicts return 409 |
 | Streaming and failure recovery | SSE events and targeted offline regressions |
 | Save and retrieve long-term memory | Milvus and a local embedding model |
 
 ## Quick start
 
-Use Python 3.12. Prepare PostgreSQL, Milvus (default: `localhost:19530`), and the local embedding model at `~/models/bge-base-zh-v1.5`. The tools module connects to Milvus and loads the embedding model during import; missing dependencies may prevent the API from starting.
+Use Python 3.12. Prepare PostgreSQL, Milvus (default: `localhost:19530`), and the local embedding model at `~/models/bge-base-zh-v1.5`. Memory modules defer optional imports and resource creation. The complete API initializes these resources while building the agent at startup; missing dependencies still prevent startup.
 
 ```bash
 git clone https://github.com/weiAX95/agent.git
@@ -35,6 +35,8 @@ DATABASE_URL=postgresql+asyncpg://agent:your_password@localhost:5432/agent
 OPENAI_API_KEY=your_key
 OPENAI_BASE_URL=https://your-model-api.example/v1
 OPENAI_MODEL=your_model
+MODEL_TIMEOUT_SECONDS=60
+MODEL_MAX_RETRIES=0
 ```
 
 Authentication also requires these values. The HS256 signing and verification keys should be the same high-entropy random secret.
@@ -50,11 +52,15 @@ JWT_ACCESS_TOKEN_EXPIRE_MINUTES=15
 Replace placeholders locally. Do not commit real credentials. The database account needs permission to create checkpoint tables on first startup. [checkpoint.py](src/agent/checkpoint.py) converts the SQLAlchemy asyncpg URL into a psycopg connection string for the same PostgreSQL database.
 The API requires JWT settings at startup; keep real secrets out of Git.
 
+Before starting the API, prepare the base schema and apply the applicable versioned SQL in [migrations](migrations/) in dependency order. Run, usage-ledger, plan-confirmation, progress, and review-receipt tables require migrations; startup `create_all` does not replace them. Missing required tables, columns, or constraints cause startup to fail. Existing isolated tests created the ORM schema before applying migrations and do not prove a clean deployment procedure. See the [backup/restore notes](docs/backup_restore.md) for prerequisites.
+
+Start the API after the schema is ready:
+
 ```bash
 python -m uvicorn api.server:app --host 127.0.0.1 --port 8000 --reload
 ```
 
-First startup initializes the API tables and LangGraph checkpoint tables. A PostgreSQL advisory lock serializes initialization across API workers.
+A PostgreSQL advisory lock serializes the permitted automatic table creation and LangGraph checkpoint initialization. Check the database connection first. A `/health` HTTP 200 does not verify restored business data.
 
 ```bash
 curl http://127.0.0.1:8000/health
@@ -84,18 +90,18 @@ curl -N -X POST http://127.0.0.1:8000/api/chat \
   -d "{\"session_id\":\"${SESSION_ID}\",\"request_id\":\"${REQUEST_ID}\",\"message\":\"Hello\"}"
 ```
 
-**API contract change (2026-10-26):** create a session before calling `/api/chat`, and supply `request_id`. The existing React frontend has not yet been adapted. This delivery covers backend persistence, not the history UI; see the [change map and verification](docs/session_storage_delivery.md).
+**Current API contract:** create a session before calling `/api/chat`, and supply `request_id`. The separate React frontend supports this contract, conversation history, and execution summaries. Isolated browser checks for plan confirmation, task progress, and review are documented in [T4](docs/plan_confirmation_t4.md), [T5](docs/daily_progress_t5.md), and [T6](docs/plan_review_t6.md). Frontend source is in a separate project; this repository keeps delivery patches in [patches](patches/). Sustained user experience remains unverified.
 
 ## Engineering details
 
-- `/api/chat` streams SSE events such as `token`, `usage`, `done`, `stopped`, and `error`. A `done` event contains the complete answer in `data.answer`.
+- `/api/chat` streams SSE events such as `token`, `agent_step`, `usage`, `done`, `stopped`, and `error`. Execution summaries are committed before `agent_step` is sent; replay does not rerun tools. A `done` event contains the complete answer in `data.answer`.
 - Token usage comes from the model provider through LangChain. Missing usage is marked unavailable rather than estimated from character counts.
 - The client sends POST JSON with `fetch` and reads the response stream; native browser `EventSource` cannot send this POST body.
 - [main.py](src/agent/main.py) uses `make_thread_id(user_id, session_id)` to produce stable, unambiguous checkpoint identities. Reusing a session ID across different users does not accidentally share short-term history.
 - Startup creates the PostgreSQL pool and agent; shutdown releases the pool. Each turn submits only the current user message. Recalled content is injected into a dynamic system prompt rather than accumulated in persisted message history. Agent replies and tool messages are persisted by checkpoints. `ChatLog` records question/answer pairs and does not restore checkpoint state.
 - `/api/chat` validates session ownership and acquires a session-level advisory lock from a dedicated pool for the full response lifetime. Overlapping requests for the same session return 409. User/assistant placeholders are committed before generation; terminal status and compatible `ChatLog` are committed before `done`/`stopped`. The request ID prevents duplicate generation on retransmission.
 - The [request-scoped chat graph](src/agent/chat_workflow.py) coordinates recall, answering, and memory updates for both synchronous and POST SSE calls. The inner agent retains PostgreSQL checkpoints. Post-answer memory failures are logged while the completed answer is returned; see the [migration record](docs/chat_graph_migration.md).
-- `done` and `stopped` events include `chat_log_id`. The separate React frontend in `/Users/zhangweiwei/Desktop/code/web/my-app` can submit answer or memory feedback to `POST /api/feedback`; see the [review and regression workflow](docs/feedback_regression.md). That frontend is outside this Git repository.
+- `done` and `stopped` events include `chat_log_id`. The separate React frontend can submit answer or memory feedback to `POST /api/feedback`; see the [review and regression workflow](docs/feedback_regression.md).
 
 ## Verification
 
@@ -105,7 +111,7 @@ With temporary conversation content:
 2. Restart the API and continue A/S; check persisted checkpoint tables and recovered context.
 3. B/S must return 404; create a separate session T for A and confirm it does not read A/S short-term history.
 
-Avoid long-term memory save/recall confounding checkpoint isolation tests. Targeted offline regressions:
+Avoid long-term memory save/recall confounding checkpoint isolation tests. These are examples of targeted offline regressions; the [workflow](.github/workflows/offline-regression.yml) is authoritative for the complete command list and test environment variables:
 
 ```bash
 python -m unittest discover -s tests -p 'test_checkpoint_flow.py'
@@ -122,16 +128,23 @@ python -m unittest discover -s tests -p 'test_chat_api.py'
 
 `test_stream_recovery.py` uses fake models to cover SSE generation failure, checkpoint cleanup, same-conversation retries, and memory-update failures after a complete answer. Other scripts, including `test_gemini.py` and `test_search.py`, may access external services during import. Use targeted commands instead of unfiltered test discovery.
 
-[GitHub Actions](.github/workflows/offline-regression.yml) runs these ten offline suites on pushes and pull requests, without connecting to real models, PostgreSQL, or Milvus.
+[Offline GitHub Actions](.github/workflows/offline-regression.yml) runs on pushes and pull requests and currently contains 35 targeted `unittest discover` commands, including a knowledge-test wildcard. The [unified evaluation workflow](.github/workflows/unified-evaluation.yml) also runs memory-dependency and evaluation tests and generates a report; command failures are no longer ignored. CI uses fake models and isolated SQLite rather than real models or Milvus. Optional PostgreSQL tests are skipped when no test database is configured.
 
-**Existing repository verification record — not a full acceptance test of current authentication and feedback:** checkpoint initialization was exercised in a temporary schema on real PostgreSQL. A fake chat model completed two turns; after closing and recreating the pool, four human/AI messages were recovered. The temporary schema was removed. FastAPI lifespan startup and `/health` returned HTTP 200 with a connected database. Two real database sessions confirmed that a second request for the same advisory lock waits for the first transaction to commit. Full `/api/chat`, real-model/Milvus integration, cross-user isolation, and concurrent load still require integration testing.
+The [T1 complete API report](docs/t1_full_api_acceptance_20261205.md) records real models, isolated PostgreSQL 18, and Milvus Lite covering login, streaming chat, memory save/rename/recall across conversations, two-user isolation, and conversation continuity after a process restart. T4–T6 provide additional real-model and browser records. These environments prepared the ORM schema before migrations; they do not verify standalone Milvus or standard deployment.
+
+The [20-goal plan evaluation](docs/plan_evaluation_t7.md) records real flows, usage, and rejected candidates; human quality review remains incomplete. The unified component report's 56 passed and 24 not run refer only to the 80 new synthetic cases. The original 24 RAG retrieval cases run separately; this is not evidence that all 104 cases passed.
+
+The [2026-12-11 PostgreSQL drill](docs/postgres_restore_drill_20261211.md) restored the archive into a new database on the same PostgreSQL 18.6 version. All 29 tables matched the source data before app startup. The complete API passed original-account login, 16 plan/confirmation replays, 20 metrics reads, and two-user isolation checks without new model calls. All-table comparison matched again after cleanup. The report records detailed fields, usage, and scope; the isolated services have been stopped.
+
+The app used a fresh, empty Milvus Lite instance only as a startup dependency; Milvus data was not restored. Chat, checkpoint, budget, and knowledge data were empty in the source archive, so their populated-data recovery was not verified. This drill covers the plan/usage snapshot, not completion of T8 or full-stack recovery.
 
 ## Known limitations
 
-- `/api/chat` derives identity from the JWT `sub` claim, and path, topic, and task APIs check ownership. These changes have not passed two-user end-to-end acceptance. The standalone graph example still needs trusted identity binding for memory tools; composite thread IDs alone do not establish project-wide access control.
+- `/api/chat` derives identity from the JWT `sub` claim, and path, topic, and task APIs check ownership. T1 verified two-user isolation in the isolated environment. The standalone graph example still needs trusted identity binding for memory tools; this evidence does not establish project-wide access control.
 - Old `InMemorySaver` history is not migrated; new deployments start with new checkpoints.
 - Lock wait timeouts, high-concurrency latency, and multi-process behavior need load testing. Checkpoint writes and `ChatLog` commits use separate connections and transactions: checkpoint state may advance even when log persistence fails. Compensation or retry behavior remains to be defined.
-- [graph.py](src/agent/graph.py) is a separate learning entry point and is not unified with the API persistence flow. Its examples are not acceptance evidence for `/api/chat`.
+- [graph.py](examples/agent/graph.py) is a separate learning entry point and is not unified with the API persistence flow. Its examples are not acceptance evidence for `/api/chat`.
+- Standalone Milvus, recovery of populated conversation/memory/budget/knowledge data, standard deployment, load behavior, and sustained personal use remain unverified. See the [completed PostgreSQL drill's scope](docs/postgres_restore_drill_20261211.md); an existing backup or successful `/health` response alone does not prove recovery.
 
 ## Further reading
 
@@ -141,5 +154,7 @@ The following documents are in Chinese:
 - [Automatic recall notes](docs/auto_recall.md)
 - [Learning progress roadmap](docs/learning_progress_roadmap.md)
 - [Agent learning roadmap](docs/agent_learning_roadmap.md)
+- [20-goal plan evaluation](docs/plan_evaluation_t7.md)
+- [Backup/restore notes](docs/backup_restore.md) and [PostgreSQL drill](docs/postgres_restore_drill_20261211.md)
 
-Code entry points: [API](api/server.py), [agent](src/agent/main.py), [memory tools](src/agent/tools.py), and [standalone graph example](src/agent/graph.py).
+Code entry points: [API](api/server.py), [agent](src/agent/main.py), [memory tools](src/agent/tools.py), and [standalone graph example](examples/agent/graph.py).

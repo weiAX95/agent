@@ -4,7 +4,7 @@
 
 基于 FastAPI、LangChain / LangGraph 的聊天 Agent 实验项目，探索流式响应、PostgreSQL 会话恢复与 Milvus 长期记忆。
 
-> **状态：实验阶段。** 已有离线回归测试和部分集成验证记录；真实模型、Milvus 与完整聊天接口的端到端联调尚未完成。当前不作为可直接对外部署的成品。
+> **状态：实验阶段。** 完整 API、真实模型、PostgreSQL 与 Milvus Lite 的隔离验收，以及同版本 PostgreSQL 计划/计量快照恢复演练已有记录。独立 Milvus、全栈数据恢复、从干净环境标准部署和持续自用仍未完成。当前不作为可直接对外部署的成品。
 
 ## 项目关注的问题
 
@@ -23,7 +23,7 @@ git clone https://github.com/weiAX95/agent.git
 cd agent
 ```
 
-从项目根目录运行。建议使用 Python 3.12；先准备 PostgreSQL、Milvus（默认 `localhost:19530`）以及本地嵌入模型 `~/models/bge-base-zh-v1.5`。当前工具模块在导入时会连接 Milvus 并加载嵌入模型，因此这些依赖不可用时，API 可能无法启动。
+从项目根目录运行。建议使用 Python 3.12；先准备 PostgreSQL、Milvus（默认 `localhost:19530`）以及本地嵌入模型 `~/models/bge-base-zh-v1.5`。记忆模块延迟导入可选依赖，单纯导入不会建立 Milvus 连接或加载嵌入模型；完整 API 在 startup 构建 Agent 时初始化这些资源，依赖不可用仍会阻止启动。
 
 ```bash
 python3.12 -m venv .venv
@@ -56,13 +56,15 @@ JWT_ACCESS_TOKEN_EXPIRE_MINUTES=15
 
 缺少这些 JWT 配置时 API 无法正常启动。
 
-启动 API：
+启动前先准备项目基础 schema，并按依赖执行 [migrations](migrations/) 中适用的版本化 SQL。Run、计量账本、计划确认、进展和复盘回执等表不由启动时的 `create_all` 代替迁移；缺少必需表、列或约束时，API 会拒绝启动。现有隔离验收使用先建 ORM schema、再应用迁移的方式，不能据此宣称从空环境标准建库流程已验。备份与恢复前提见 [操作说明](docs/backup_restore.md)。
+
+在 schema 已准备好的环境中启动 API：
 
 ```bash
 python -m uvicorn api.server:app --host 127.0.0.1 --port 8000 --reload
 ```
 
-首次启动会初始化 API 使用的 SQLAlchemy 表和 LangGraph checkpoint 表；初始化过程由 PostgreSQL advisory lock 串行化，避免多个 API worker 同时执行迁移。检查数据库连接，再发送聊天请求：
+启动期间允许自动建表的部分和 LangGraph checkpoint 初始化由 PostgreSQL advisory lock 串行化。先检查数据库连接，再发送聊天请求；`/health` 的 HTTP 200 不能代替恢复后业务数据的验证：
 
 ```bash
 curl http://127.0.0.1:8000/health
@@ -94,15 +96,15 @@ curl -N -X POST http://127.0.0.1:8000/api/chat \
 
 ## 工程细节
 
-`/api/chat` 使用 SSE 返回 `token`、`usage`、`done`、`stopped` 或 `error` 事件。`usage` 是模型供应商经 LangChain 返回的真实 token 统计；供应商未返回时标记不可用，不按字符数伪造估算。前端以 `fetch` 发送 POST JSON 并读取响应流；浏览器原生 `EventSource` 不支持这里使用的 POST 请求体。收到 `done` 时，`data.answer` 是完整回复。[main.py](src/agent/main.py) 用 `make_thread_id(user_id, session_id)` 生成稳定且无歧义的 checkpoint 线程 ID；同一用户、同一会话会继续之前的短期历史，不同用户复用相同 `session_id` 也不会意外共用线程。API 启动时创建 PostgreSQL 连接池和 Agent，关闭时释放连接。每轮只提交当前用户消息；召回内容通过动态系统提示传入，不累积到持久化消息历史中。Agent 回复和工具消息仍由 checkpoint 保存。`ChatLog` 只记录问答，不承担 checkpoint 恢复状态的工作。
+`/api/chat` 使用 SSE 返回 `token`、`agent_step`、`usage`、`done`、`stopped` 或 `error` 事件。`agent_step` 是提交到数据库后发送的执行摘要，历史重放不会重新执行工具。`usage` 是模型供应商经 LangChain 返回的真实 token 统计；供应商未返回时标记不可用，不按字符数伪造估算。前端以 `fetch` 发送 POST JSON 并读取响应流；浏览器原生 `EventSource` 不支持这里使用的 POST 请求体。收到 `done` 时，`data.answer` 是完整回复。[main.py](src/agent/main.py) 用 `make_thread_id(user_id, session_id)` 生成稳定且无歧义的 checkpoint 线程 ID；同一用户、同一会话会继续之前的短期历史，不同用户复用相同 `session_id` 也不会意外共用线程。API 启动时创建 PostgreSQL 连接池和 Agent，关闭时释放连接。每轮只提交当前用户消息；召回内容通过动态系统提示传入，不累积到持久化消息历史中。Agent 回复和工具消息仍由 checkpoint 保存。`ChatLog` 只记录问答，不承担 checkpoint 恢复状态的工作。
 
 `/api/chat` 先验证会话归属，再通过独立连接池持有 session advisory lock，覆盖消息占位提交、模型执行和最终结果写入。同一会话并发请求返回 409，不排队盲跑；不同会话使用不同锁键。每轮先提交用户消息和生成中的助手消息，结束后更新状态并兼容写入 `ChatLog`，提交成功后才发终态。请求幂等依靠 `request_id`：相同正文重放终态，同键不同正文返回 409。详情与修改地图见 [新会话存储交付](docs/session_storage_delivery.md)。
 
 正式聊天流程由 [请求级业务图](src/agent/chat_workflow.py) 编排召回、回答和长期记忆维护；图本身不另存 checkpoint。同步调用与 POST SSE 接口共享这些阶段，流式 token、断线停止和失败清理仍由原有 Agent 流处理。回答后的记忆维护失败会记录服务端异常并保留回答；节点与验证范围见 [迁移记录](docs/chat_graph_migration.md)。
 
-**当前调用合约**：`/api/chat` 要求先创建会话并提供 `request_id`。独立 React 前端已经接入该流程、历史会话和执行过程展示；前端不在本仓库 Git 提交中，真实环境体验仍由用户按需验收。详见[前端当前接入说明](../web/my-app/docs/chat_current.md)。
+**当前调用合约**：`/api/chat` 要求先创建会话并提供 `request_id`。独立 React 前端已经接入该流程、历史会话和执行摘要；草稿确认、任务进度与复盘界面的隔离浏览器验证见 [T4](docs/plan_confirmation_t4.md)、[T5](docs/daily_progress_t5.md)、[T6](docs/plan_review_t6.md)。前端源码在独立项目中，本仓库的 [patches](patches/) 保存交付补丁；持续使用体验仍待验收。
 
-独立的 React 前端位于 `/Users/zhangweiwei/Desktop/code/web/my-app`。新版本的 `done` / `stopped` 事件附带 `chat_log_id`；页面可将回答问题或记忆问题提交到 `POST /api/feedback`，由服务端按当前用户验证记录归属。人工脱敏、回归样本提升及基线对比命令见 [反馈回归流程](docs/feedback_regression.md)。
+`done` / `stopped` 事件附带 `chat_log_id`；页面可将回答问题或记忆问题提交到 `POST /api/feedback`，由服务端按当前用户验证记录归属。人工脱敏、回归样本提升及基线对比命令见 [反馈回归流程](docs/feedback_regression.md)。
 
 ## 验证会话恢复与隔离
 
@@ -110,7 +112,7 @@ curl -N -X POST http://127.0.0.1:8000/api/chat \
 2. 重启 API，再用用户 A、会话 S 追问，确认仍能接续；在 PostgreSQL 中确认已建立 checkpoint 表。
 3. 用户 B 使用 A 的会话 S 必须返回 404；为 A 另外创建会话 T，确认不会读到 A/S 的短期会话内容。
 
-测试时选择临时对话内容，避免长期记忆自动保存或召回影响对 checkpoint 隔离的判断。离线回归可运行：
+测试时选择临时对话内容，避免长期记忆自动保存或召回影响对 checkpoint 隔离的判断。以下是部分离线回归示例；完整命令及测试环境变量以 [工作流](.github/workflows/offline-regression.yml) 为准：
 
 ```bash
 python -m unittest discover -s tests -p 'test_checkpoint_flow.py'
@@ -127,18 +129,23 @@ python -m unittest discover -s tests -p 'test_chat_api.py'
 
 `test_stream_recovery.py` 使用假模型验证 SSE 生成失败、checkpoint 清理、同会话重试，以及完整回答后记忆更新失败的边界。现有 `test_gemini.py`、`test_search.py` 等脚本可能在导入时访问外部服务，请使用上面的定向命令，避免直接执行全量 `unittest discover` 或 pytest 默认收集。
 
-GitHub Actions 会在每次 push 和 pull request 时自动运行以上十组离线回归，配置位于 `.github/workflows/offline-regression.yml`。这些工作流不连接真实模型、PostgreSQL 或 Milvus。
+GitHub Actions 在每次 push 和 pull request 时运行 [离线回归工作流](.github/workflows/offline-regression.yml)，当前包含 35 条定向 `unittest discover` 命令，其中知识库测试按通配符收集。[统一评估工作流](.github/workflows/unified-evaluation.yml) 另运行记忆依赖边界和统一评估测试，并生成报告；命令失败不再被忽略。这些 CI 使用假模型和隔离 SQLite，不连接真实模型或 Milvus；需要 PostgreSQL 的可选测试没有配置测试库时跳过。
 
-以下为仓库原有的验证记录，不能代替当前认证和反馈流程的完整端到端验收。
+[T1 完整 API 报告](docs/t1_full_api_acceptance_20261205.md) 已记录真实模型、隔离 PostgreSQL 18 与 Milvus Lite 下的登录、流式聊天、记忆保存/改名/跨会话召回、双用户隔离和进程重启后续聊；T4～T6 另有真实模型与浏览器流程记录。这些环境先准备 ORM schema 再应用迁移，不代表独立 Milvus 服务或标准部署通过。
 
-此前已在真实 PostgreSQL 的临时 schema 中执行 checkpoint 初始化，以假聊天模型完成两轮调用，并在关闭、重建连接池后恢复出 4 条 human/AI 消息；临时 schema 已清理。此前 FastAPI 的实际生命周期启动和 `/health` 检查也已通过（HTTP 200、数据库已连接）。另用两个真实数据库会话确认同一 advisory lock 的第二个请求会等待第一个事务提交。完整 `/api/chat`、真实模型与 Milvus 的端到端流程、跨用户隔离及并发负载仍需联调。
+[20 个学习目标评估](docs/plan_evaluation_t7.md) 保留了真实流程、用量和候选回归记录，人工质量评审仍未完成。统一组件报告中的 56 通过、24 未运行只对应新增的 80 条合成样本；原 24 条 RAG 检索样本独立运行，不能合并声称 104 条均通过。
+
+2026-12-11 的 [PostgreSQL 恢复演练](docs/postgres_restore_drill_20261211.md) 将快照恢复到同版本 PostgreSQL 18.6 的新空库；启动应用前，全部 29 张表的数据与源归档一致。正式 API 的原账号登录、16 份计划/确认重放、20 份计量和双用户隔离均通过，没有新增模型调用；清理探针后再次全表比较一致。详细字段、用量和证据范围见演练记录，隔离服务已停止。
+
+本次完整应用使用全新空 Milvus Lite 作为启动依赖，没有恢复 Milvus 数据；源快照的聊天、checkpoint、预算和知识数据均为空，未验证这些非空数据的恢复。此结果只覆盖该计划/计量快照，不代表 T8 或全栈恢复完成。
 
 ## 当前边界
 
-- `/api/chat` 从 JWT `sub` 获取 `user_id`，路径、主题和任务接口加入了所有权检查；双用户端到端验收仍未完成。独立 Graph 示例的记忆工具仍需可信身份绑定；不能仅凭复合线程 ID 断言整个项目已完成访问控制。
+- `/api/chat` 从 JWT `sub` 获取 `user_id`，路径、主题和任务接口有所有权检查；双用户隔离已在 T1 隔离环境验证。独立 Graph 示例的记忆工具仍需可信身份绑定；不能据此断言整个项目已完成访问控制。
 - 旧版 `InMemorySaver` 中的历史不会自动迁移到 PostgreSQL；新部署从新的 checkpoint 开始。
 - 当前 `/api/chat` 用独立连接池的 PostgreSQL session advisory lock 互斥同一会话；高并发延迟、多进程与进程退出边界仍需在真实负载下验证。checkpoint 写入与 `ChatLog` 提交使用不同连接和事务，因此日志提交失败时，checkpoint 可能已经更新；需要按业务要求补偿或重试。
 - `examples/agent/graph.py` 是独立的 Graph 学习入口，不使用 API 的会话持久化流程；不要把它的示例行为当作 `/api/chat` 的验收结果。
+- 独立 Milvus、非空会话/记忆/预算/知识数据恢复、标准部署、负载与持续自用仍待验证。已完成的 PostgreSQL 演练范围见 [记录](docs/postgres_restore_drill_20261211.md)；已有备份文件或 `/health` 成功不能单独作为恢复通过的结论。
 
 ## 项目文档
 
@@ -152,6 +159,8 @@ GitHub Actions 会在每次 push 和 pull request 时自动运行以上十组离
 - [网关基建与评测路线](docs/gateway_evaluation_roadmap.md)：API、模型与工具边界，以及运行和质量指标。
 - [反馈回归流程](docs/feedback_regression.md)：用户负反馈的审核、脱敏和版本对比。
 - [统一评测集](docs/unified_evaluation.md)：104 条样本的覆盖矩阵、离线命令、分域报告和复核边界。
+- [计划效果评估](docs/plan_evaluation_t7.md)：20 个学习目标的真实流程、计量与未完成人评。
+- [备份恢复操作](docs/backup_restore.md) 与 [PostgreSQL 演练记录](docs/postgres_restore_drill_20261211.md)：恢复范围、前提与当前验收状态。
 - [文档整理规划](docs/documentation_reorganization_plan.md)：当前文档的合并、拆分、归档及迁移顺序。
 
 主要代码入口为 [API](api/server.py)、[主 Agent 与聊天](src/agent/main.py)、[记忆决策](src/agent/memory/decisions.py)、[记忆存储](src/agent/memory/store.py)、[检索工具](src/agent/web_tools.py) 和 [独立 Graph 示例](examples/agent/graph.py)。旧的 `src.agent.tools` 导入路径仍可使用，它仅转发到新模块。

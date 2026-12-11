@@ -1,6 +1,6 @@
 # 项目文档导航
 
-更新日期：2026-12-04。以下“当前”表示与仓库现有代码对照后的说明，不表示真实环境已验收。前端位于独立目录 `../web/my-app`，不在本仓库的 Git 提交中。
+更新日期：2026-12-11。以下“当前”表示与仓库现有代码对照后的说明，不表示真实环境已验收。前端位于独立目录 `../web/my-app`，补丁随后端保留在 `patches/`。
 
 ## 当前实现
 
@@ -8,6 +8,9 @@
 | --- | --- |
 | 产品版本与下一步 | [产品路线](../tasks/plan.md)、[执行清单](../tasks/todo.md) |
 | 目标到计划草稿 | [T3 接口与状态](plan_draft_current.md)、[实施步骤](../tasks/plan_draft_t3.md) |
+| 计划草稿结构修正 | [一次修正与取消边界](plan_schema_repair.md)、[第三轮验收](plan_schema_repair_results_20261210.md) |
+| 计划依赖实验 | [第四轮结果、反例与候选撤回](plan_prerequisites_results_20261211.md) |
+| 备份与恢复 | [操作范围与步骤](backup_restore.md)、[PostgreSQL 隔离恢复演练](postgres_restore_drill_20261211.md) |
 | 草稿确认保存 | [T4 接口与恢复](plan_confirmation_t4.md) |
 | 聊天、主子 Agent、执行过程 | [正式聊天业务图](graph.md) |
 | 共享知识库 RAG | [当前实现与接口](knowledge_rag_current.md)、[修改待办](rag/todo.md)、[操作说明](rag/operations.md)、[实测结果](rag/verification.md) |
@@ -16,7 +19,7 @@
 | 长期记忆 | [当前记忆机制](memory_current.md) |
 | 身份与授权 | [JWT 与项目身份边界](jwt_auth.md) |
 | 反馈与评测 | [20 个学习目标评估](plan_evaluation_t7.md)、[统一组件评测](unified_evaluation.md)、[反馈回归](feedback_regression.md)、[AI 网关当前实现](ai_gateway_current.md)、[网关与评测路线](gateway_evaluation_roadmap.md) |
-| 前端聊天 | [前端当前接入说明](../../web/my-app/docs/chat_current.md) |
+| 前端聊天与计划 | [T4](plan_confirmation_t4.md)、[T5](daily_progress_t5.md)、[T6](plan_review_t6.md)、[前端补丁](../patches/) |
 
 ## 记录与学习
 

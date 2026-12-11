@@ -3,15 +3,14 @@
 import os
 from functools import lru_cache
 
-from langchain_huggingface import HuggingFaceEmbeddings
-from pymilvus import DataType, MilvusClient
-
 MEMORY_COLLECTION = "agent_memory"
 KNOWLEDGE_COLLECTION = "demo_collection"
 
 
 @lru_cache(maxsize=1)
 def get_embed_model():
+    from langchain_huggingface import HuggingFaceEmbeddings
+
     model_path = os.path.expanduser("~/models/bge-base-zh-v1.5")
     return HuggingFaceEmbeddings(model_name=model_path)
 
@@ -19,6 +18,8 @@ def get_embed_model():
 def _ensure_memory_collection(connection):
     if connection.has_collection(MEMORY_COLLECTION):
         return
+    from pymilvus import DataType
+
     schema = connection.create_schema(auto_id=False, enable_dynamic_field=False)
     schema.add_field(field_name="id", datatype=DataType.VARCHAR, is_primary=True, max_length=64)
     schema.add_field(field_name="user_id", datatype=DataType.VARCHAR, max_length=64)
@@ -34,6 +35,8 @@ def _ensure_memory_collection(connection):
 
 @lru_cache(maxsize=1)
 def get_client():
+    from pymilvus import MilvusClient
+
     connection = MilvusClient(uri=os.getenv("MILVUS_URI", "http://localhost:19530"),
                               db_name=os.getenv('MILVUS_DB_NAME', 'default'))
     try:
