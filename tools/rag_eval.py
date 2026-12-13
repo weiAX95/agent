@@ -290,7 +290,7 @@ def live_backend():
     model_path = Path(os.path.expanduser('~/models/bge-base-zh-v1.5'))
     require(model_path.is_dir(), 'Existing local BGE model is required; no downloads performed')
     # Production get_client can create agent_memory. Fail first if it is absent.
-    client = MilvusClient(uri=os.getenv('MILVUS_URI', 'http://localhost:19530'),
+    client = MilvusClient(uri=resources.milvus_uri(),
                          db_name=os.getenv('MILVUS_DB_NAME', 'default'), timeout=10)
     try:
         for name in (resources.MEMORY_COLLECTION, store.KNOWLEDGE_COLLECTION):

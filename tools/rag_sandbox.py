@@ -36,6 +36,7 @@ def main(argv=None):
     from sqlalchemy.orm import Session
     from api.config import settings
     from src.agent.checkpoint import checkpoint_dsn
+    from src.agent.memory.client import milvus_uri
     from tools import rag_eval
     name = 'rag_eval_' + uuid.uuid4().hex[:16]
     out = args.out or ROOT / 'output/rag' / name
@@ -45,7 +46,7 @@ def main(argv=None):
     os.environ['MILVUS_DB_NAME'] = name
     os.environ['KNOWLEDGE_OCR'] = '0'
     os.environ['KNOWLEDGE_PDF_LAYOUT'] = '0'
-    uri = os.getenv('MILVUS_URI', 'http://localhost:19530')
+    uri = milvus_uri()
     admin = MilvusClient(uri=uri, timeout=10)
     schema_created = db_created = False
     engine = None

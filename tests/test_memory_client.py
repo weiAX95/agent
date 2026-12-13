@@ -158,6 +158,28 @@ class MemoryClientColdReopenTests(unittest.TestCase):
         client.close.assert_called_once()
         self.assertEqual(self.memory.get_client.cache_info().currsize, 0)
 
+    def test_lite_path_is_passed_to_client_without_setting_the_sdk_server_uri(self):
+        client, _ = self.fake_released_client()
+        module = types.ModuleType("pymilvus")
+        module.MilvusClient = Mock(return_value=client)
+        with patch.dict(os.environ, {"MILVUS_LITE_PATH": "/tmp/example.db"}, clear=True), \
+                patch.dict(sys.modules, {"pymilvus": module}):
+            self.memory.get_client()
+            self.assertNotIn("MILVUS_URI", os.environ)
+        module.MilvusClient.assert_called_once_with(uri="/tmp/example.db", db_name="default")
+
+    def test_ambiguous_or_invalid_lite_paths_do_not_connect(self):
+        module = types.ModuleType("pymilvus")
+        module.MilvusClient = Mock()
+        for settings in ({"MILVUS_URI": "http://localhost:19530", "MILVUS_LITE_PATH": "/tmp/local.db"},
+                         {"MILVUS_LITE_PATH": "/tmp/no-suffix"},
+                         {"MILVUS_LITE_PATH": "https://example.invalid/remote.db"}):
+            with self.subTest(settings=settings), patch.dict(os.environ, settings, clear=True), \
+                    patch.dict(sys.modules, {"pymilvus": module}):
+                with self.assertRaises(ValueError):
+                    self.memory.get_client()
+        module.MilvusClient.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
