@@ -4,7 +4,7 @@
 
 An experimental chat agent built with FastAPI and LangChain / LangGraph, exploring streaming responses, PostgreSQL conversation recovery, and long-term memory with Milvus.
 
-> **Status: experimental.** Isolated API/model/PostgreSQL/Milvus Lite checks and a same-version PostgreSQL plan/usage snapshot restore drill are documented. Standalone Milvus, full-stack data recovery, standard deployment from a clean environment, and sustained personal use remain unverified. This is not a ready-to-deploy public service.
+> **Experimental.** Isolated checks cover a fresh Python environment and PostgreSQL database, a real model through the complete API, and recovery of PostgreSQL, Milvus Lite and archived documents after stopping writes. Standalone Milvus, deployment to a new host, in-flight recovery and sustained personal use remain unverified.
 
 ## Problems explored
 
@@ -52,7 +52,17 @@ JWT_ACCESS_TOKEN_EXPIRE_MINUTES=15
 Replace placeholders locally. Do not commit real credentials. The database account needs permission to create checkpoint tables on first startup. [checkpoint.py](src/agent/checkpoint.py) converts the SQLAlchemy asyncpg URL into a psycopg connection string for the same PostgreSQL database.
 The API requires JWT settings at startup; keep real secrets out of Git.
 
-Before starting the API, prepare the base schema and apply the applicable versioned SQL in [migrations](migrations/) in dependency order. Run, usage-ledger, plan-confirmation, progress, and review-receipt tables require migrations; startup `create_all` does not replace them. Missing required tables, columns, or constraints cause startup to fail. Existing isolated tests created the ORM schema before applying migrations and do not prove a clean deployment procedure. See the [backup/restore notes](docs/backup_restore.md) for prerequisites.
+Choose one vector backend. For a server, set `MILVUS_URI=http://localhost:19530`. For single-process local use, set only `MILVUS_LITE_PATH=./output/agent.db` and create its parent directory. PyMilvus parses `MILVUS_URI` as a server address at import time. Lite 3.2.1 stores its data in the entire local directory.
+
+For a first installation, create a dedicated empty database from `template0` with permission to create tables in `public`. Replace `agent` below with the database name in `DATABASE_URL`. The first command checks the target. The second creates four base tables and applies 13 migrations in one transaction.
+
+```bash
+mkdir -p output
+python -m tools.bootstrap_database --database agent
+python -m tools.bootstrap_database --database agent --apply
+```
+
+The command rejects databases with existing application objects. For upgrades, apply the applicable [versioned SQL](migrations/). For restores, follow the [restore instructions](docs/backup_restore.md) without bootstrapping the destination. The API creates six remaining application tables, the chat model-profile column and the checkpoint tables at first startup.
 
 Start the API after the schema is ready:
 
@@ -128,7 +138,7 @@ python -m unittest discover -s tests -p 'test_chat_api.py'
 
 `test_stream_recovery.py` uses fake models to cover SSE generation failure, checkpoint cleanup, same-conversation retries, and memory-update failures after a complete answer. Other scripts, including `test_gemini.py` and `test_search.py`, may access external services during import. Use targeted commands instead of unfiltered test discovery.
 
-[Offline GitHub Actions](.github/workflows/offline-regression.yml) runs on pushes and pull requests and currently contains 35 targeted `unittest discover` commands, including a knowledge-test wildcard. The [unified evaluation workflow](.github/workflows/unified-evaluation.yml) also runs memory-dependency and evaluation tests and generates a report; command failures are no longer ignored. CI uses fake models and isolated SQLite rather than real models or Milvus. Optional PostgreSQL tests are skipped when no test database is configured.
+[Offline GitHub Actions](.github/workflows/offline-regression.yml) runs on pushes and pull requests and currently contains 35 targeted `unittest discover` commands, including a knowledge-test wildcard. The [unified evaluation workflow](.github/workflows/unified-evaluation.yml) also runs memory-dependency and evaluation tests and generates a report; command failures are no longer ignored. These workflows use fake models and isolated SQLite rather than real models or Milvus. Optional PostgreSQL tests are skipped when no test database is configured. A separate [bootstrap workflow](.github/workflows/postgres-bootstrap.yml) runs on PostgreSQL 18 and checks initialization, rejection of existing databases and rollback.
 
 The [T1 complete API report](docs/t1_full_api_acceptance_20261205.md) records real models, isolated PostgreSQL 18, and Milvus Lite covering login, streaming chat, memory save/rename/recall across conversations, two-user isolation, and conversation continuity after a process restart. T4–T6 provide additional real-model and browser records. These environments prepared the ORM schema before migrations; they do not verify standalone Milvus or standard deployment.
 
@@ -136,7 +146,7 @@ The [20-goal plan evaluation](docs/plan_evaluation_t7.md) records real flows, us
 
 The [2026-12-11 PostgreSQL drill](docs/postgres_restore_drill_20261211.md) restored the archive into a new database on the same PostgreSQL 18.6 version. All 29 tables matched the source data before app startup. The complete API passed original-account login, 16 plan/confirmation replays, 20 metrics reads, and two-user isolation checks without new model calls. All-table comparison matched again after cleanup. The report records detailed fields, usage, and scope; the isolated services have been stopped.
 
-The app used a fresh, empty Milvus Lite instance only as a startup dependency; Milvus data was not restored. Chat, checkpoint, budget, and knowledge data were empty in the source archive, so their populated-data recovery was not verified. This drill covers the plan/usage snapshot, not completion of T8 or full-stack recovery.
+That snapshot had no populated chat, checkpoint, budget or knowledge data. The [December 13 drill](docs/nonempty_restore_drill_20261213.md) separately verified 102 rows across 29 tables, two memories, one knowledge chunk, document archives, user isolation, replay and a new follow-up on the restored thread.
 
 ## Known limitations
 
@@ -144,7 +154,7 @@ The app used a fresh, empty Milvus Lite instance only as a startup dependency; M
 - Old `InMemorySaver` history is not migrated; new deployments start with new checkpoints.
 - Lock wait timeouts, high-concurrency latency, and multi-process behavior need load testing. Checkpoint writes and `ChatLog` commits use separate connections and transactions: checkpoint state may advance even when log persistence fails. Compensation or retry behavior remains to be defined.
 - [graph.py](examples/agent/graph.py) is a separate learning entry point and is not unified with the API persistence flow. Its examples are not acceptance evidence for `/api/chat`.
-- Standalone Milvus, recovery of populated conversation/memory/budget/knowledge data, standard deployment, load behavior, and sustained personal use remain unverified. See the [completed PostgreSQL drill's scope](docs/postgres_restore_drill_20261211.md); an existing backup or successful `/health` response alone does not prove recovery.
+- The new Python environment and database used existing Docker infrastructure and local BGE weights. Standalone Milvus, production roles and credentials, in-flight recovery, load and sustained personal use remain unverified.
 
 ## Further reading
 
