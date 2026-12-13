@@ -5,7 +5,9 @@ from pathlib import Path
 import subprocess
 import sys
 import textwrap
+import types
 import unittest
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -105,6 +107,56 @@ class MemoryClientOptionalDependencyTests(unittest.TestCase):
             assert memory.get_client.cache_info().currsize == 0
             assert memory.get_embed_model.cache_info().currsize == 0
         """)
+
+
+class MemoryClientColdReopenTests(unittest.TestCase):
+    def setUp(self):
+        from src.agent.memory import client as memory
+        self.memory = memory
+        memory.get_client.cache_clear()
+        self.addCleanup(memory.get_client.cache_clear)
+
+    def fake_released_client(self, fail_load=False):
+        loaded = set()
+        records = [{"id": "memory-one", "user_id": "fixture-owner",
+                    "memory_key": "user_name", "memory": "fictional name"}]
+
+        def load(collection_name, **_kwargs):
+            if fail_load:
+                raise RuntimeError("memory collection load failed")
+            loaded.add(collection_name)
+
+        def query(*, collection_name, **_kwargs):
+            if collection_name not in loaded:
+                raise RuntimeError("collection released: call load_collection before query")
+            return records
+
+        return types.SimpleNamespace(
+            has_collection=Mock(return_value=True), load_collection=Mock(side_effect=load),
+            query=Mock(side_effect=query), close=Mock(), create_collection=Mock(
+                side_effect=AssertionError("existing collection must not be recreated")),
+        ), records
+
+    def test_cold_reopen_loads_existing_memory_before_first_query(self):
+        client, records = self.fake_released_client()
+        module = types.ModuleType("pymilvus")
+        module.MilvusClient = Mock(return_value=client)
+        with patch.dict(sys.modules, {"pymilvus": module}):
+            self.assertIs(self.memory.get_client(), client)
+            from src.agent.memory.store import _get_memories_by_keys
+            self.assertEqual(_get_memories_by_keys("fixture-owner", ["user_name"]), records)
+        client.create_collection.assert_not_called()
+        client.close.assert_not_called()
+
+    def test_failed_memory_load_closes_new_client_and_does_not_cache_it(self):
+        client, _records = self.fake_released_client(fail_load=True)
+        module = types.ModuleType("pymilvus")
+        module.MilvusClient = Mock(return_value=client)
+        with patch.dict(sys.modules, {"pymilvus": module}):
+            with self.assertRaisesRegex(RuntimeError, "memory collection load failed"):
+                self.memory.get_client()
+        client.close.assert_called_once()
+        self.assertEqual(self.memory.get_client.cache_info().currsize, 0)
 
 
 if __name__ == "__main__":

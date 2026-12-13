@@ -4,7 +4,7 @@ import tempfile
 import unittest
 import uuid
 from datetime import datetime, timedelta, timezone
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 from api.base import Base
@@ -87,6 +87,25 @@ class KnowledgeJobsTests(unittest.TestCase):
         self.assertEqual(self.run_job(job, takeover), 'lease_lost')
         with Session(self.engine) as session:
             self.assertIsNone(session.get(KnowledgeDocument, job.document_id))
+
+    def test_reconcile_loads_released_vectors_before_scanning(self):
+        client = Mock()
+        client.has_collection.return_value = True
+        doc, revision = uuid.uuid4(), uuid.uuid4()
+        iterator = Mock()
+        iterator.next.side_effect = [[{'document_id': str(doc), 'revision': str(revision)}], []]
+
+        def scan(collection_name, **kwargs):
+            if not client.load_collection.called:
+                raise RuntimeError('collection released')
+            return iterator
+
+        client.query_iterator.side_effect = scan
+        with patch('src.agent.memory.client.get_client', return_value=client):
+            preview = reconcile(self.engine, cleaner=self.clean, scan_vectors=True)
+        self.assertEqual(len(preview['candidates']), 1)
+        self.assertFalse(preview['cleaned'])
+        iterator.close.assert_called_once()
 
     def test_reconciliation_never_deletes_active_revision(self):
         active = self.submit(); self.run_job(active)

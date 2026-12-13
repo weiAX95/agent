@@ -3,11 +3,65 @@ import sys
 import types
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from src.agent import knowledge_store as store
 
 
 class RetrievalBoundsTests(unittest.TestCase):
+    def test_cold_reopen_loads_existing_knowledge_before_vector_search(self):
+        loaded = set()
+
+        def load(collection_name, **_kwargs):
+            loaded.add(collection_name)
+
+        def search(*, collection_name, **_kwargs):
+            if collection_name not in loaded:
+                raise RuntimeError('collection released: call load_collection before search')
+            return [[{'id': 'chunk-one', 'distance': .9, 'entity': {
+                'document_id': 'document-one', 'revision': 'revision-one',
+                'filename': 'fixture.md', 'page': 1, 'text': 'fictional evidence',
+            }}]]
+
+        client = SimpleNamespace(has_collection=Mock(return_value=True),
+                                 load_collection=Mock(side_effect=load), search=Mock(side_effect=search),
+                                 create_collection=Mock(side_effect=AssertionError('must not recreate')))
+        trace_token = store.last_retrieval.set(None)
+        try:
+            with patch('src.agent.memory.client.get_client', return_value=client), \
+                 patch.object(store, 'get_embed_model', return_value=SimpleNamespace(embed_query=lambda _query: [0.])), \
+                 patch.object(store, '_active_revisions', return_value={'document-one': ('revision-one', 'fixture.md')}):
+                hits = store._search_vector_chunks('fictional question', limit=1)
+        finally:
+            store.last_retrieval.reset(trace_token)
+        self.assertEqual([hit['chunk_id'] for hit in hits], ['chunk-one'])
+        client.has_collection.assert_called_once()
+        client.load_collection.assert_called_once()
+        client.create_collection.assert_not_called()
+
+    def test_missing_knowledge_collection_is_not_created_during_read(self):
+        client = SimpleNamespace(has_collection=Mock(return_value=False),
+                                 load_collection=Mock(side_effect=AssertionError('missing collection must not be loaded')),
+                                 create_collection=Mock(side_effect=AssertionError('read must not create collection')),
+                                 search=Mock(side_effect=AssertionError('missing collection must not be searched')))
+        with patch('src.agent.memory.client.get_client', return_value=client), \
+             patch.object(store, 'get_embed_model', side_effect=AssertionError('no embedding needed')):
+            self.assertEqual(store._search_vector_chunks('fictional question', limit=1), [])
+        client.create_collection.assert_not_called()
+        client.load_collection.assert_not_called()
+        client.search.assert_not_called()
+
+    def test_failed_knowledge_load_can_retry_on_the_shared_client(self):
+        client = Mock()
+        client.has_collection.return_value = True
+        client.load_collection.side_effect = [RuntimeError('load failed'), None]
+        with patch('src.agent.memory.client.get_client', return_value=client):
+            with self.assertRaisesRegex(RuntimeError, 'load failed'):
+                store.delete_document_chunks('doc')
+            client.delete.assert_not_called()
+            store.delete_document_chunks('doc')
+        client.delete.assert_called_once()
+        client.close.assert_not_called()
+
     def test_rerank_orders_candidates_without_dropping_metadata(self):
         from src.agent.rag import rerank as rerank_module
 
@@ -64,6 +118,7 @@ class RetrievalBoundsTests(unittest.TestCase):
                  'page':1,'text':'旧事实'},'id':'old-chunk','distance':.9}
         class Client:
             def has_collection(self,*args,**kwargs):return True
+            def load_collection(self,*args,**kwargs):pass
             def search(self, *, limit, **kwargs):
                 hits = [stale]*limit
                 if limit == 1000:hits[900] = valid
@@ -87,6 +142,7 @@ class RetrievalBoundsTests(unittest.TestCase):
         stale={'entity':{'document_id':'live','revision':'old','page':1,'text':'旧事实'},
                'id':'old','distance':.9}
         client=SimpleNamespace(has_collection=lambda *a,**k:True,
+                               load_collection=Mock(),
                                search=lambda **k:[[stale]*k['limit']])
         lexical=[{'document_id':'live','revision':'new','chunk_id':'new','page':1,
                   'text':'预约需要两天','title':'doc','score':None}]

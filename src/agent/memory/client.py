@@ -17,6 +17,8 @@ def get_embed_model():
 
 def _ensure_memory_collection(connection):
     if connection.has_collection(MEMORY_COLLECTION):
+        # A persisted collection can be released after a cold restart.
+        connection.load_collection(MEMORY_COLLECTION, timeout=30)
         return
     from pymilvus import DataType
 

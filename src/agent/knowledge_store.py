@@ -40,8 +40,15 @@ def get_client():
     # 从 src.agent.memory.client 导入 get_client（别名 factory），供下方相关数据结构与业务步骤。
     from src.agent.memory.client import get_client as factory
 
-    # 返回当前处理结果，由调用方继续决定下一步。
     return factory()
+
+
+def load_existing_knowledge_collection(client) -> bool:
+    """冷启动时已存在的集合可能处于 released 状态。读取和清理均不创建集合。"""
+    if not client.has_collection(KNOWLEDGE_COLLECTION, timeout=10):
+        return False
+    client.load_collection(KNOWLEDGE_COLLECTION, timeout=30)
+    return True
 
 
 # 定义函数：延迟取得缓存的本地 Embedding 模型，避免重复加载模型权重。
@@ -87,10 +94,7 @@ def ensure_knowledge_collection() -> None:
     # 准备「client」：延迟取得共享 Milvus 客户端，避免导入模块时立刻连接外部服务。
     client = get_client()
     # 检查本分支的前置条件；只有条件成立才执行下方处理，其他情况保留原有状态。
-    if client.has_collection(KNOWLEDGE_COLLECTION, timeout=10):
-        # 加载已有/新建集合，使向量索引可用于检索。
-        client.load_collection(KNOWLEDGE_COLLECTION, timeout=30)
-        # 当前步骤已完成或无需继续，直接结束本函数。
+    if load_existing_knowledge_collection(client):
         return
     # 创建显式字段结构并关闭自动 ID/动态字段，主键由 revision 与序号确定。
     schema = client.create_schema(auto_id=False, enable_dynamic_field=False)
@@ -205,7 +209,7 @@ def delete_document_chunks(
     # 准备「client」：延迟取得共享 Milvus 客户端，避免导入模块时立刻连接外部服务。
     client = get_client()
     # 确认本步骤所需的输入、结果或资源是否缺失，缺失时走明确回退路径。
-    if not client.has_collection(KNOWLEDGE_COLLECTION, timeout=10):
+    if not load_existing_knowledge_collection(client):
         # 当前步骤已完成或无需继续，直接结束本函数。
         return
     # 准备「expression」：整理当前步骤需要的数据。
@@ -298,7 +302,7 @@ def _search_vector_chunks(
     # 准备「client」：延迟取得共享 Milvus 客户端，避免导入模块时立刻连接外部服务。
     client = get_client()
     # 确认本步骤所需的输入、结果或资源是否缺失，缺失时走明确回退路径。
-    if not client.has_collection(KNOWLEDGE_COLLECTION, timeout=10):
+    if not load_existing_knowledge_collection(client):
         # 没有可用输入或结果，返回空容器；上层据此区分无结果和实际异常。
         return []
     # 把问题前 2000 字符编码为向量，限制输入规模；向量相似不等于有事实答案。
