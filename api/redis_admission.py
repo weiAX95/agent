@@ -32,7 +32,9 @@ if active >= concurrent_limit then return {2, rpm, active} end
 redis.call('ZADD', KEYS[1], now, run_id)
 redis.call('PEXPIRE', KEYS[1], window_ms + 1000)
 redis.call('ZADD', KEYS[2], now + lease_ms, run_id)
-redis.call('PEXPIRE', KEYS[2], lease_ms + 1000)
+-- 同一用户的不同 Run 可有不同截止时间。按最晚到期的租约回收整个集合。
+local latest = redis.call('ZRANGE', KEYS[2], -1, -1, 'WITHSCORES')
+redis.call('PEXPIREAT', KEYS[2], tonumber(latest[2]) + 1000)
 return {0, rpm + 1, active + 1}
 """
 

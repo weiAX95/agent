@@ -253,10 +253,13 @@ def persisted_chat_response(turn, agent, chat_stream, usage_payload,
                     if status == "stopped":
                         # rollback() expires the ORM instance used by terminal_event.
                         await turn.db.refresh(turn.assistant)
+                    # 预算清理可能 rollback 并过期 ORM；先捕获已持久化终态的纯值，
+                    # 仍等清理完成后再发送，避免迟读触发隐式异步数据库查询。
+                    completed_event = terminal_event(turn)
                     # 先结算和清理，再发 SSE 终止事件；断线不能打断已确认终态的清理。
                     await finalize_admission()
                 await queue.put(("usage", usage_payload(usage)))
-                await queue.put(terminal_event(turn))
+                await queue.put(completed_event)
                 logger.info(
                     "chat_gateway request_id=%s status=%s duration_ms=%d first_token_ms=%s",
                     turn.request_id, status, int((time.monotonic() - started_at) * 1000),

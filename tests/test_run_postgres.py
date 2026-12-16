@@ -37,7 +37,9 @@ class RunPostgresTests(unittest.IsolatedAsyncioTestCase):
         if make_url(DB_URL).database != "gateway_m2_test":
             raise ValueError("Run PostgreSQL 测试仅允许 gateway_m2_test 数据库")
         self.engine = create_async_engine(DB_URL)
+        self.addAsyncCleanup(self.engine.dispose)
         async with self.engine.begin() as connection:
+            self.assertEqual(await connection.scalar(text("SELECT current_database()")), "gateway_m2_test")
             await connection.execute(text("DROP TABLE IF EXISTS public.agent_run_reconciliations"))
             await connection.execute(text("DROP TABLE IF EXISTS public.agent_runs"))
             await connection.execute(text("DROP TABLE IF EXISTS public.side_effect_log"))
@@ -63,13 +65,22 @@ class RunPostgresTests(unittest.IsolatedAsyncioTestCase):
                 request_id=uuid.uuid4(), seq=1, role="assistant",
                 status="completed", content="迁移前答案", finished_at=datetime.now(UTC),
             ))
-            migration = Path("migrations/20261117_agent_runs.sql").read_text()
-            # asyncpg 预编译语句只接受单条 SQL，按迁移文件中的语句顺序逐条执行。
-            statements = [part.strip() for part in migration.split(";")
-                          if "CREATE TABLE" in part or "ALTER TABLE" in part]
-            for _ in range(2):
-                for statement in statements:
-                    await connection.exec_driver_sql(statement)
+            # 同一事务内执行完整脚本，按分号拆分会破坏非聊天 Run 迁移中的 DO 块。
+            driver = (await connection.get_raw_connection()).driver_connection
+            runs = Path("migrations/20261117_agent_runs.sql").read_text()
+            nonchat = Path("migrations/20261204_gateway_nonchat_runs.sql").read_text()
+            await driver.execute(runs)
+            await connection.execute(text("""
+                INSERT INTO public.agent_runs
+                    (id, owner_id, session_id, request_id, assistant_message_id,
+                     status, max_steps, deadline_at, finished_at)
+                SELECT :run_id, :owner, session_id, request_id, id, 'succeeded', 1, now(), finished_at
+                FROM public.chat_messages WHERE id = :message
+            """), {"run_id": uuid.uuid4(), "owner": self.legacy_owner, "message": self.legacy_message})
+            await driver.execute(nonchat)
+            # 再执行一次完整升级，确认已有记录和约束均可保留。
+            await driver.execute(runs)
+            await driver.execute(nonchat)
             self.assertIsNotNone(await connection.scalar(text("SELECT to_regclass('public.agent_runs')")))
             self.assertIsNotNone(await connection.scalar(text(
                 "SELECT to_regclass('public.agent_run_reconciliations')"
@@ -97,11 +108,11 @@ class RunPostgresTests(unittest.IsolatedAsyncioTestCase):
             await db.flush()
             await db.commit()
 
-    async def asyncTearDown(self):
-        await self.engine.dispose()
-
     async def test_legacy_chat_data_survives_forward_and_schema_rollback(self):
         async with self.engine.begin() as connection:
+            self.assertEqual(await connection.scalar(
+                select(AgentRun.run_kind).where(AgentRun.assistant_message_id == self.legacy_message)
+            ), "chat")
             self.assertEqual(await connection.scalar(
                 select(ChatSession.next_message_seq).where(ChatSession.id == self.legacy_session)
             ), 2)
@@ -314,7 +325,8 @@ async def main():
         async def side_effect(_state):
             request = urllib.request.Request(os.environ['RUN_TEST_EFFECT_URL'],
                                              data=b'run-effect', method='POST')
-            with urllib.request.urlopen(request, timeout=3) as response:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(request, timeout=3) as response:
                 assert response.status == 200
             async with engine.begin() as conn:
                 await conn.execute(text('INSERT INTO public.side_effect_log DEFAULT VALUES'))
@@ -361,10 +373,11 @@ asyncio.run(main())
             self.assertEqual(snapshot["message_status"], "interrupted")
             self.assertEqual(snapshot["checkpoint_id"], checkpoint.checkpoint["id"])
             self.assertFalse(snapshot["external_effects_verified"])
+            cli_env = dict(os.environ, DATABASE_URL=DB_URL)
             inspection = await asyncio.create_subprocess_exec(
                 sys.executable, "-m", "tools.inspect_run",
                 "--run-id", str(run_id), "--owner-id", str(self.owner),
-                env=os.environ.copy(), stdout=asyncio.subprocess.PIPE,
+                env=cli_env, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
             inspection_out, inspection_err = await inspection.communicate()
@@ -389,7 +402,7 @@ asyncio.run(main())
                 "--checkpoint-id", checkpoint.checkpoint["id"],
                 "--external-effect-status", "confirmed",
                 "--evidence-ref", "ticket:INC-123", "--confirm-abandon",
-                env=os.environ.copy(), stdout=asyncio.subprocess.PIPE,
+                env=cli_env, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
             out, err = await command.communicate()

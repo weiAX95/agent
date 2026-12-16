@@ -44,15 +44,15 @@ class BudgetPostgresTests(unittest.IsolatedAsyncioTestCase):
         engine = create_async_engine(DB_URL)
         try:
             async with engine.begin() as connection:
+                self.assertEqual(await connection.scalar(text("SELECT current_database()")), "gateway_m4_test")
                 for table in (User.__table__, ChatSession.__table__, ChatMessage.__table__,
                               AgentRun.__table__, GatewayPriceVersion.__table__,
                               GatewayModelCall.__table__, GatewayUsageEvent.__table__):
                     await connection.run_sync(table.create, checkfirst=True)
                 migration = Path("migrations/20261124_gateway_budget_reservations.sql").read_text()
+                driver = (await connection.get_raw_connection()).driver_connection
                 for _ in range(2):
-                    for statement in migration.split(";"):
-                        if statement.strip() and "CREATE " in statement:
-                            await connection.exec_driver_sql(statement.strip())
+                    await driver.execute(migration)
                 for name in ("gateway_budget_accounts", "gateway_budget_reservations",
                              "gateway_budget_adjustments"):
                     self.assertIsNotNone(await connection.scalar(text(

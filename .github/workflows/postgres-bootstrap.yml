@@ -1,0 +1,35 @@
+name: PostgreSQL bootstrap
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  bootstrap:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_DB: agent_bootstrap_test
+          POSTGRES_PASSWORD: disposable-ci-only
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres -d agent_bootstrap_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install database test dependencies
+        run: python -m pip install SQLAlchemy==2.0.52 'psycopg[binary]==3.3.6' python-dotenv==1.2.3
+      - name: Verify fresh schema and rollback on PostgreSQL
+        env:
+          BOOTSTRAP_TEST_POSTGRES_URL: postgresql+psycopg://postgres:disposable-ci-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/agent_bootstrap_test
+        run: python -m unittest discover -s tests -p 'test_bootstrap_postgres.py' -v

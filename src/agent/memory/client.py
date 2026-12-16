@@ -7,6 +7,19 @@ MEMORY_COLLECTION = "agent_memory"
 KNOWLEDGE_COLLECTION = "demo_collection"
 
 
+def milvus_uri() -> str:
+    """Keep Lite paths out of the server URI parsed when PyMilvus is imported."""
+    local = os.getenv("MILVUS_LITE_PATH")
+    server = os.getenv("MILVUS_URI")
+    if not local:
+        return server or "http://localhost:19530"
+    if server:
+        raise ValueError("MILVUS_LITE_PATH 与 MILVUS_URI 只能配置一项")
+    if "://" in local or not local.endswith(".db"):
+        raise ValueError("MILVUS_LITE_PATH 必须是以 .db 结尾的本地路径")
+    return os.path.abspath(os.path.expanduser(local))
+
+
 @lru_cache(maxsize=1)
 def get_embed_model():
     from langchain_huggingface import HuggingFaceEmbeddings
@@ -17,6 +30,8 @@ def get_embed_model():
 
 def _ensure_memory_collection(connection):
     if connection.has_collection(MEMORY_COLLECTION):
+        # A persisted collection can be released after a cold restart.
+        connection.load_collection(MEMORY_COLLECTION, timeout=30)
         return
     from pymilvus import DataType
 
@@ -35,10 +50,10 @@ def _ensure_memory_collection(connection):
 
 @lru_cache(maxsize=1)
 def get_client():
+    uri = milvus_uri()
     from pymilvus import MilvusClient
 
-    connection = MilvusClient(uri=os.getenv("MILVUS_URI", "http://localhost:19530"),
-                              db_name=os.getenv('MILVUS_DB_NAME', 'default'))
+    connection = MilvusClient(uri=uri, db_name=os.getenv('MILVUS_DB_NAME', 'default'))
     try:
         _ensure_memory_collection(connection)
     except Exception:

@@ -359,12 +359,13 @@ def reconcile(engine, *, cleaner=None, apply=False, scan_vectors=False):
             KnowledgeIndexJob.status.in_(['failed', 'conflict', 'succeeded', 'cancelled']))).all())
     # 检查本分支的前置条件；只有条件成立才执行下方处理，其他情况保留原有状态。
     if scan_vectors:
-        # 从 src.agent.knowledge_store 导入 get_client, KNOWLEDGE_COLLECTION，供下方相关数据结构与业务步骤。
-        from src.agent.knowledge_store import get_client, KNOWLEDGE_COLLECTION
+        from src.agent.knowledge_store import (
+            KNOWLEDGE_COLLECTION, get_client, load_existing_knowledge_collection,
+        )
         # 准备「client」：延迟取得共享 Milvus 客户端，避免导入模块时立刻连接外部服务。
         client = get_client()
         # 检查本分支的前置条件；只有条件成立才执行下方处理，其他情况保留原有状态。
-        if client.has_collection(KNOWLEDGE_COLLECTION):
+        if load_existing_knowledge_collection(client):
             # 准备「分批盘点 Milvus 元数据的游标」：调用 client.query_iterator 完成当前步骤。
             iterator = client.query_iterator(collection_name=KNOWLEDGE_COLLECTION, batch_size=1000,
                 # 设置「需要返回的元数据字段」参数，使当前调用使用明确的配置或元数据。
