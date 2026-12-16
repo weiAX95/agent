@@ -46,28 +46,24 @@ class UsagePostgresTests(unittest.IsolatedAsyncioTestCase):
         engine = create_async_engine(DB_URL)
         try:
             async with engine.begin() as connection:
+                self.assertEqual(await connection.scalar(text("SELECT current_database()")), "gateway_m3_test")
                 # 前置 M2 表只用于隔离测试；目标库必须先执行正式 M2 迁移。
                 for table in (User.__table__, ChatSession.__table__, ChatMessage.__table__,
                               AgentRun.__table__):
                     await connection.run_sync(table.create, checkfirst=True)
-                migration = Path("migrations/20261118_gateway_usage.sql").read_text()
-                statements = [part.strip() for part in migration.split(";")
-                              if "CREATE TABLE" in part or "CREATE INDEX" in part]
+                # 保留函数体、触发器和索引，按实际部署顺序重复执行完整迁移。
+                driver = (await connection.get_raw_connection()).driver_connection
+                migrations = [
+                    Path("migrations", name).read_text() for name in (
+                        "20261118_gateway_usage.sql",
+                        "20261120_gateway_call_price_snapshot.sql",
+                        "20261120_gateway_ledger_append_only.sql",
+                        "20261121_gateway_call_reconciliations.sql",
+                    )
+                ]
                 for _ in range(2):
-                    for statement in statements:
-                        await connection.exec_driver_sql(statement)
-                    await connection.exec_driver_sql(Path(
-                        "migrations/20261120_gateway_call_price_snapshot.sql").read_text())
-                    append_only_sql = Path(
-                        "migrations/20261120_gateway_ledger_append_only.sql").read_text()
-                    for statement in append_only_sql.split("\n\n"):
-                        if "CREATE OR REPLACE" in statement:
-                            await connection.exec_driver_sql(statement)
-                    for statement in Path(
-                        "migrations/20261121_gateway_call_reconciliations.sql"
-                    ).read_text().split(";\n"):
-                        if "CREATE TABLE" in statement or "CREATE OR REPLACE TRIGGER" in statement:
-                            await connection.exec_driver_sql(statement.strip() + ";")
+                    for migration in migrations:
+                        await driver.execute(migration)
                 for name in ("gateway_price_versions", "gateway_model_calls", "gateway_usage_events"):
                     self.assertIsNotNone(await connection.scalar(text(
                         "SELECT to_regclass(:name)"), {"name": f"public.{name}"}))
