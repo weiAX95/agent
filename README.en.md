@@ -4,7 +4,7 @@
 
 An experimental chat agent built with FastAPI and LangChain / LangGraph, exploring streaming responses, PostgreSQL conversation recovery, and long-term memory with Milvus.
 
-> **Experimental.** Isolated checks cover a fresh Python environment and PostgreSQL database, a real model through the complete API, and recovery of PostgreSQL, Milvus Lite and archived documents after stopping writes. Standalone Milvus, deployment to a new host, in-flight recovery and sustained personal use remain unverified.
+> **Experimental.** Isolated checks cover a fresh Python environment and PostgreSQL database, a real model through the complete API, and recovery of PostgreSQL, Milvus Lite and archived documents after stopping writes. Standalone Milvus, deployment to a new host, recovery during a live provider call and sustained personal use remain unverified.
 
 ## Problems explored
 
@@ -148,13 +148,15 @@ The [2026-12-11 PostgreSQL drill](docs/postgres_restore_drill_20261211.md) resto
 
 That snapshot had no populated chat, checkpoint, budget or knowledge data. The [December 13 drill](docs/nonempty_restore_drill_20261213.md) separately verified 102 rows across 29 tables, two memories, one knowledge chunk, document archives, user isolation, replay and a new follow-up on the restored thread.
 
+The [December 16 drill](docs/backup_restore.md#执行中断与并发租约) killed a worker while it waited for a local provider stub. The original request was sent once and its budget reservation remained in place. Switching to an empty Redis database immediately admitted a different session. See [gateway diagnostics](docs/ai_gateway_m4_progress.md#在哪里查看一次请求) for per-request steps, usage and reservations.
+
 ## Known limitations
 
 - `/api/chat` derives identity from the JWT `sub` claim, and path, topic, and task APIs check ownership. T1 verified two-user isolation in the isolated environment. The standalone graph example still needs trusted identity binding for memory tools; this evidence does not establish project-wide access control.
 - Old `InMemorySaver` history is not migrated; new deployments start with new checkpoints.
 - Lock wait timeouts, high-concurrency latency, and multi-process behavior need load testing. Checkpoint writes and `ChatLog` commits use separate connections and transactions: checkpoint state may advance even when log persistence fails. Compensation or retry behavior remains to be defined.
 - [graph.py](examples/agent/graph.py) is a separate learning entry point and is not unified with the API persistence flow. Its examples are not acceptance evidence for `/api/chat`.
-- The new Python environment and database used existing Docker infrastructure and local BGE weights. Standalone Milvus, production roles and credentials, in-flight recovery, load and sustained personal use remain unverified.
+- The new Python environment and database used existing Docker infrastructure and local BGE weights. Standalone Milvus, production roles and credentials, late receipts from live providers, load and sustained personal use remain unverified.
 
 ## Further reading
 

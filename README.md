@@ -4,7 +4,7 @@
 
 基于 FastAPI、LangChain / LangGraph 的聊天 Agent 实验项目，探索流式响应、PostgreSQL 会话恢复与 Milvus 长期记忆。
 
-> **状态仍为实验阶段。** 已验证新 Python 环境和 PostgreSQL 空库启动、完整 API 与真实模型交互，以及停写后恢复 PostgreSQL、Milvus Lite 和文档归档。独立 Milvus、新主机部署、在途恢复与持续自用仍待验证。
+> **状态仍为实验阶段。** 已验证新 Python 环境和 PostgreSQL 空库启动、完整 API 与真实模型交互，以及停写后恢复 PostgreSQL、Milvus Lite 和文档归档。独立 Milvus、新主机部署、真实上游中断恢复与持续自用仍待验证。
 
 ## 项目关注的问题
 
@@ -149,13 +149,15 @@ GitHub Actions 在每次 push 和 pull request 时运行 [离线回归工作流]
 
 12 月 11 日的快照中，聊天、checkpoint、预算和知识数据为空。[12 月 13 日非空恢复记录](docs/nonempty_restore_drill_20261213.md) 另行验证了 29 张表的 102 行数据、两条记忆、一个知识块、文档归档、跨用户隔离与原请求重放，并用新请求验证了恢复后续聊。
 
+[12 月 16 日在途恢复演练](docs/backup_restore.md#执行中断与并发租约)用本机模拟上游验证了进程中断后原请求没有重发，未知费用继续预留。切换到空 Redis 后，其他会话可以立即获得并发名额。查看单次请求的步骤、计量和预算，见[网关诊断入口](docs/ai_gateway_m4_progress.md#在哪里查看一次请求)。
+
 ## 当前边界
 
 - `/api/chat` 从 JWT `sub` 获取 `user_id`，路径、主题和任务接口有所有权检查；双用户隔离已在 T1 隔离环境验证。独立 Graph 示例的记忆工具仍需可信身份绑定；不能据此断言整个项目已完成访问控制。
 - 旧版 `InMemorySaver` 中的历史不会自动迁移到 PostgreSQL；新部署从新的 checkpoint 开始。
 - 当前 `/api/chat` 用独立连接池的 PostgreSQL session advisory lock 互斥同一会话；高并发延迟、多进程与进程退出边界仍需在真实负载下验证。checkpoint 写入与 `ChatLog` 提交使用不同连接和事务，因此日志提交失败时，checkpoint 可能已经更新；需要按业务要求补偿或重试。
 - `examples/agent/graph.py` 是独立的 Graph 学习入口，不使用 API 的会话持久化流程；不要把它的示例行为当作 `/api/chat` 的验收结果。
-- 新 Python 环境和空库启动使用了已有的 Docker 与 BGE 模型。独立 Milvus、生产角色和密钥、在途执行恢复、负载与持续自用仍待验证。
+- 新 Python 环境和空库启动使用了已有的 Docker 与 BGE 模型。独立 Milvus、生产角色和密钥、真实供应商迟到回执、负载与持续自用仍待验证。
 
 ## 项目文档
 
