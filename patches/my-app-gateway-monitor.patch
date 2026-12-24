@@ -437,7 +437,7 @@ index 0000000..43d54ae
 +}
 diff --git a/src/hooks/useGatewayMonitor.ts b/src/hooks/useGatewayMonitor.ts
 new file mode 100644
-index 0000000..e4d985a
+index 0000000..12563e8
 --- /dev/null
 +++ b/src/hooks/useGatewayMonitor.ts
 @@ -0,0 +1,102 @@
@@ -464,7 +464,7 @@ index 0000000..e4d985a
 +  const filtered = matching(runs, filter);
 +  const selected = pickRun(filtered, pinned);
 +
-+  // Wait for the previous cycle to finish. Never enqueue a second timer over slow reads.
++  // 上一轮读取完成后才计时，避免慢请求期间累积轮询。
 +  useEffect(() => {
 +    if (!automatic || busy) return;
 +    const timer = document.hidden ? undefined : window.setTimeout(refresh, interval);
@@ -495,7 +495,7 @@ index 0000000..e4d985a
 +        const candidates = matching(items, filter);
 +        const target = pickRun(candidates, pinned);
 +        if (target) {
-+          // The list needs one read. Only inspect the selected chat, never fan out over all rows.
++          // 只并行查询选中记录的详情和计量，避免为列表里的每一行发请求。
 +          const [diagnostics, metrics] = await Promise.all([
 +            getRunDiagnostics(accessToken, target, signal),
 +            getRunMetrics(accessToken, target.run_id, signal),
@@ -519,7 +519,7 @@ index 0000000..e4d985a
 +          listed ? '暂时无法读取请求详情。' : '暂时无法读取网关记录。');
 +      } finally {
 +        window.clearTimeout(deadline);
-+        controller.abort(); // Also stop the sibling read if one of the two requests failed.
++        controller.abort(); // 一项失败时，同时停止另一项仍在进行的读取。
 +        if (!disposed) setBusy(false);
 +      }
 +    }
@@ -789,7 +789,7 @@ index 54b54ba..f5e7bd3 100644
 +}
 diff --git a/src/lib/gateway.ts b/src/lib/gateway.ts
 new file mode 100644
-index 0000000..a2666b3
+index 0000000..8e284b4
 --- /dev/null
 +++ b/src/lib/gateway.ts
 @@ -0,0 +1,73 @@
@@ -813,13 +813,13 @@ index 0000000..a2666b3
 +  return filter === 'all' ? runs : runs.filter(run => category(run) === filter);
 +}
 +
-+// Never show a different request when the pinned row leaves the list.
++// 固定的请求移出列表时保留空选中状态，避免悄悄切换到另一条请求。
 +export function pickRun(runs: GatewayRun[], pinned: string | null) {
 +  return pinned ? runs.find(run => run.run_id === pinned) : runs[0];
 +}
 +
-+// Diagnostics orders events by time and ID. Match the latest real provider receipt
-+// per call, including receipts that only contain one of the two token counts.
++// 诊断事件已按时间和 ID 排序。按计量接口的规则选每次调用最新的供应商回执，
++// 即使只返回输入或输出 Token，也保留已知的一项。
 +export function tokenSnapshot(d: GatewayDiagnostics, m: GatewayMetrics) {
 +  const s = d.summary;
 +  const consistent = m.run_kind === 'chat' && d.run.run_id === m.run_id && d.run.status === m.status &&
@@ -843,7 +843,7 @@ index 0000000..a2666b3
 +  return { input, output, partial: complete < s.call_count };
 +}
 +
-+// Decimal strings can exceed JS Number precision or use exponent notation (e.g. 0E-12).
++// Decimal 字符串可能超过 JS Number 的精度，也可能采用指数形式（如 0E-12）。
 +export function amount(value: string | null) {
 +  if (value === null) return '未知';
 +  if (/^-?0(?:\.0+)?(?:e[+-]?\d+)?$/i.test(value)) return '0.00';
