@@ -1,0 +1,1059 @@
+diff --git a/src/App.tsx b/src/App.tsx
+index bcd4e34..e9ea6b8 100644
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -35,6 +35,7 @@ import {
+ import Markdown from "./components/Markdown";
+ import ExecutionTimeline from "./components/ExecutionTimeline";
+ import KnowledgePanel from "./components/KnowledgePanel";
++import GatewayButton from "./components/GatewayButton";
+ import ResearchSources, { collectResearchSources } from "./components/ResearchSources";
+ import CopyButton from "./components/CopyButton";
+ import SessionSidebar from "./components/SessionSidebar";
+@@ -229,9 +230,9 @@ function App() {
+               className="rounded-lg p-2 text-slate-300 hover:bg-white/10 hover:text-white md:hidden">
+               <PanelLeft className="h-5 w-5" aria-hidden />
+             </button>
+-            <div className="brand-orb h-9 w-9 shrink-0" aria-hidden />
++            <div className="brand-orb hidden h-9 w-9 shrink-0 sm:block" aria-hidden />
+             <div className="leading-tight">
+-              <h1 className="text-[15px] font-semibold tracking-wide text-white">
++              <h1 className="whitespace-nowrap text-[15px] font-semibold tracking-wide text-white">
+                 Agent Chat
+               </h1>
+               <p className="hidden text-[11px] text-slate-400 sm:block">
+@@ -240,7 +241,11 @@ function App() {
+             </div>
+           </div>
+
+-          <div className="flex items-center gap-2">
++          <div className="flex items-center gap-1 sm:gap-2">
++            {auth.user && accessToken && (
++              <GatewayButton key={auth.user.id} accessToken={accessToken} onUnauthorized={doLogout} sessionId={sessionId}
++                onOpen={() => setShowUsage(false)} />
++            )}
+             <button type="button" onClick={() => setKnowledgeOpen(true)} aria-label="打开共享知识库"
+               className="top-action inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] transition">
+               <Database className="h-3.5 w-3.5" aria-hidden />
+diff --git a/src/components/GatewayButton.tsx b/src/components/GatewayButton.tsx
+new file mode 100644
+index 0000000..cc73432
+--- /dev/null
++++ b/src/components/GatewayButton.tsx
+@@ -0,0 +1,44 @@
++import { useState } from 'react';
++import { Gauge, LoaderCircle } from 'lucide-react';
++
++type Panel = typeof import('./GatewayMonitor').default;
++type Props = {
++  accessToken: string;
++  sessionId: string | null;
++  onUnauthorized: () => void;
++  onOpen: () => void;
++};
++
++export default function GatewayButton({ onOpen, ...props }: Props) {
++  const [Panel, setPanel] = useState<Panel | null>(null);
++  const [loading, setLoading] = useState(false);
++  const [failed, setFailed] = useState(false);
++
++  async function open() {
++    if (loading) return;
++    onOpen();
++    setLoading(true);
++    setFailed(false);
++    try {
++      const module = await import('./GatewayMonitor');
++      setPanel(() => module.default);
++    } catch {
++      setFailed(true);
++    } finally {
++      setLoading(false);
++    }
++  }
++
++  return <div className="relative">
++    <button type="button" className="top-action flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] transition"
++      aria-haspopup="dialog" aria-label="打开网关监控" title="网关监控" aria-busy={loading} onClick={open}>
++      {loading ? <LoaderCircle className="h-3.5 w-3.5 motion-safe:animate-spin" aria-hidden /> :
++        <Gauge className="h-3.5 w-3.5" aria-hidden />}
++      <span className="hidden sm:inline">网关</span>
++    </button>
++    {failed && <p role="alert" className="absolute right-0 top-full z-30 mt-2 w-44 rounded-lg bg-slate-900 p-3 text-xs text-amber-200">
++      网关面板加载失败，请重新打开。
++    </p>}
++    {Panel && <Panel {...props} onClose={() => setPanel(null)} />}
++  </div>;
++}
+diff --git a/src/components/GatewayMonitor.css b/src/components/GatewayMonitor.css
+new file mode 100644
+index 0000000..3de819f
+--- /dev/null
++++ b/src/components/GatewayMonitor.css
+@@ -0,0 +1,134 @@
++.gateway {
++  --rule: 1px solid var(--border-soft);
++  width: min(1060px, 94vw);
++  height: min(800px, 91dvh);
++  max-width: 100vw;
++  max-height: 100dvh;
++  margin: auto;
++  border: 1px solid var(--border-strong);
++  border-radius: 18px;
++  background: var(--surface);
++  color: var(--text-primary);
++  font-size: 14px;
++  line-height: 1.55;
++  font-variant-numeric: tabular-nums;
++  overflow: hidden;
++  overflow-wrap: anywhere;
++  box-shadow: 0 24px 90px #0008;
++}
++.gateway[open] { display: flex; flex-direction: column; }
++.gateway::backdrop { background: rgb(4 11 15 / 76%); backdrop-filter: blur(5px); }
++.gateway :is(button, summary) { cursor: pointer; }
++.gateway :is(button, summary):focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; }
++.gateway button:disabled { opacity: .6; cursor: wait; }
++.gateway svg { width: 17px; height: 17px; flex-shrink: 0; }
++.gateway :is(p, small, time), .gw-actions > span { color: var(--text-secondary); font-size: 13px; }
++.gateway small { display: block; font-size: 12px; }
++.gateway :is(h2,h3), .gw-toolbar, .gw-actions, .gw-actions > *, .gw-line, .gw-filters button,
++.gw-budget, .gw-warning, .gw-alert { display: flex; align-items: center; gap: 8px; }
++.gw-line, .gw-toolbar { justify-content: space-between; }
++.gw-toolbar { padding: 18px 24px; }
++.gw-toolbar h2 { font-size: 20px; font-weight: 650; }
++.gw-toolbar h2 svg { color: var(--accent); width: 23px; height: 23px; }
++.gw-toolbar p { margin-top: 3px; }
++.gw-actions button, .gw-alert button, .gw-back {
++  justify-content: center;
++  background: var(--surface-raised);
++  border: 1px solid var(--border-strong);
++  border-radius: 9px;
++  min-height: 36px;
++  padding: 7px 10px;
++  font-size: 13px;
++}
++.gw-actions > span { margin-right: 6px; }
++.gw-actions button[aria-pressed=true], .gw-list button[aria-pressed=true] { color: var(--accent-strong); }
++.gw-actions button:hover, .gw-alert button:hover, .gw-back:hover { border-color: var(--accent); }
++.gw-filters { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; padding: 0 24px 18px; }
++.gateway [data-tone=active] { --tone: #9ed0ff; }
++.gateway [data-tone=succeeded] { --tone: #85e1c1; }
++.gateway [data-tone=issue] { --tone: #ffc587; }
++.gateway [data-tone=cancelled] { --tone: #c0becf; }
++.gw-filters button {
++  justify-content: space-between;
++  padding: 10px 16px;
++  border: var(--rule);
++  border-radius: 10px;
++  background: #10191d;
++  color: var(--text-secondary);
++  font-size: 13px;
++}
++.gw-filters b { font-size: 21px; font-weight: 600; color: var(--tone, var(--text-primary)); }
++.gw-filters button:hover { border-color: var(--border-strong); }
++.gw-filters button[aria-pressed=true] { background: #1b3939; border-color: #54a598; color: var(--text-primary); }
++.gw-alert { padding: 8px 24px; gap: 16px; background: #462e19; color: #ffcf99; }
++.gw-empty { flex: 1; display: grid; place-content: center; justify-items: center; gap: 16px; color: var(--text-secondary); padding: 24px; }
++.gw-empty svg { width: 36px; height: 36px; color: var(--accent); }
++.gw-body { border-top: var(--rule); display: grid; grid-template-columns: 30% minmax(0, 1fr); flex: 1; min-height: 0; }
++.gw-list, .gw-detail { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
++.gw-list { border-right: var(--rule); background: #10191d; }
++.gw-list > .gw-line { padding: 14px 18px; border-bottom: var(--rule); }
++.gw-list > .gw-line button { padding: 4px; color: var(--text-secondary); font-size: 12px; }
++.gw-list > .gw-line button[aria-pressed=true]::before { content: '●'; font-size: 9px; margin-right: 6px; }
++.gw-row { width: 100%; padding: 15px 18px; border-bottom: var(--rule); }
++.gw-row:hover { background: var(--surface-raised); }
++.gw-row[aria-current=true] { box-shadow: inset 3px 0 var(--accent); background: #1a3436; }
++.gw-row .gw-line + .gw-line { margin-top: 7px; color: var(--text-secondary); font-size: 12px; }
++.gw-row code { color: var(--text-primary); font-size: 14px; }
++.gw-badge { color: var(--tone); background: color-mix(in srgb, var(--tone) 11%, transparent); border-radius: 5px; padding: 2px 8px; font-size: 12px; white-space: nowrap; }
++.gw-detail { padding: 20px 24px 24px; }
++.gw-detail h3 { font-size: 15px; font-weight: 620; }
++.gw-detail h3 svg { color: var(--accent); }
++.gw-detail h3 span, .gw-detail h3 code { color: var(--text-secondary); font-size: 13px; font-weight: 400; }
++.gw-detail > .gw-line h3 { font-size: 18px; }
++.gw-meta { margin: 4px 0 14px; }
++.gateway .gw-warning { color: #ffd096; margin: 8px 0; }
++.gw-facts { display: grid; grid-template-columns: 1fr 1.3fr 1.15fr; border: var(--rule); border-radius: 10px; background: #111b20; }
++.gw-facts > div { padding: 12px 14px; }
++.gw-facts > div + div { border-left: var(--rule); }
++.gw-facts strong { display: block; font-weight: 620; font-size: 17px; margin: 4px 0; }
++.gw-detail section { margin-top: 16px; }
++.gw-detail section + section, .gw-ids { padding-top: 16px; border-top: var(--rule); }
++.gw-detail section h3 { margin-bottom: 9px; }
++.gw-detail summary { width: fit-content; padding: 6px 0; color: var(--accent-strong); font-size: 13px; }
++.gw-call + .gw-call { border-top: 1px dashed var(--border-soft); }
++.gw-call summary { display: grid; width: 100%; grid-template-columns: auto minmax(0,1fr) auto auto; gap: 12px; align-items: center; padding: 10px 0; color: var(--text-secondary); }
++.gw-call summary::-webkit-details-marker { display: none; }
++.gw-call[open] summary svg { transform: rotate(90deg); }
++.gw-call summary b { font-size: 14px; color: var(--text-primary); font-weight: 550; }
++.gw-call summary:hover b { color: var(--accent-strong); }
++.gw-call summary > :last-child { min-width: 42px; color: var(--tone); text-align: right; }
++.gw-data { padding: 12px; background: #10191d; border-radius: 8px; font-size: 13px; }
++.gw-event { margin-top: 10px; padding: 0 10px; border-left: 2px solid var(--border-strong); }
++.gw-budget { flex-wrap: wrap; column-gap: 24px; margin-bottom: 4px; }
++.gw-budget b { color: var(--text-primary); font-weight: 600; }
++.gw-step { display: flex; gap: 12px; padding: 4px 0; font-size: 13px; }
++.gw-step span:first-of-type { flex-shrink: 0; }
++.gw-step span:last-child { color: var(--text-secondary); }
++.gw-ids { margin-top: 16px; }
++.gw-back { display: none; }
++@media (max-width: 880px) {
++  .gw-body { grid-template-columns: 240px minmax(0,1fr); }
++  .gw-facts > div, .gw-filters button { padding: 9px; }
++  .gw-detail { padding: 16px; }
++}
++@media (max-width: 700px) {
++  .gateway { width: 100vw; height: 100dvh; border-radius: 0; border: 0; }
++  .gw-toolbar { padding: 14px; flex-wrap: wrap; }
++  .gw-toolbar h2 { font-size: 17px; }
++  .gw-toolbar p { font-size: 11px; }
++  .gw-actions { gap: 5px; }
++  .gw-actions button { padding: 7px; font-size: 12px; gap: 4px; }
++  .gw-actions > span { display: none; }
++  .gw-filters { gap: 5px; padding: 0 12px 12px; }
++  .gw-filters button { flex-direction: column-reverse; gap: 0; padding: 5px 0; font-size: 12px; }
++  .gw-filters b { font-size: 17px; }
++  .gw-body { grid-template-columns: minmax(0,1fr); }
++  .gw-body[data-detail=true] .gw-list, .gw-body[data-detail=false] .gw-detail { display: none; }
++  .gw-back { display: flex; gap: 6px; align-items: center; margin-bottom: 14px; }
++  .gw-detail { padding-bottom: max(24px, env(safe-area-inset-bottom)); }
++  .gw-step { flex-wrap: wrap; gap: 4px 10px; }
++  .gw-step span:last-child { flex-basis: 100%; }
++  .gw-facts strong { font-size: 15px; }
++  .gw-facts small { font-size: 11px; }
++  .gw-call summary { gap: 7px; }
++}
+diff --git a/src/components/GatewayMonitor.tsx b/src/components/GatewayMonitor.tsx
+new file mode 100644
+index 0000000..43d54ae
+--- /dev/null
++++ b/src/components/GatewayMonitor.tsx
+@@ -0,0 +1,204 @@
++import { useLayoutEffect, useRef, useState } from 'react';
++import {
++  Activity, ArrowLeft, ChevronRight, CircleAlert, Clock3, Gauge, Inbox,
++  Layers3, Pause, Play, RefreshCw, Wallet, X,
++} from 'lucide-react';
++import useGatewayMonitor from '../hooks/useGatewayMonitor';
++import type { GatewayDiagnostics, GatewayRun } from '../lib/api';
++import { amount, category, costLabel, duration, filters, matching, type Filter, type tokenSnapshot } from '../lib/gateway';
++import './GatewayMonitor.css';
++
++type Auth = { accessToken: string; onUnauthorized: () => void; sessionId: string | null };
++type Usage = { tokens: ReturnType<typeof tokenSnapshot> };
++const states: Record<string, string> = {
++  created: '等待中', running: '执行中', succeeded: '成功', failed: '失败', timed_out: '超时',
++  cancelled: '已取消', unknown: '未知', started: '已开始', completed: '已完成',
++  stopped: '已停止', skipped: '已跳过', interrupted: '已中断', streaming: '生成中',
++};
++const stages: Record<string, string> = { answer: '生成回答', memory: '记忆处理', research: '检索资料' };
++const sources: Record<string, string> = { provider: '供应商', transport: '传输层', manual: '人工', recovery: '恢复核对' };
++const dates = new Intl.DateTimeFormat('zh-CN', {
++  month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
++});
++const stamp = (time: string) => dates.format(new Date(time));
++const count = (n: number | null) => n === null ? '未知' : n.toLocaleString('zh-CN');
++
++function RunBadge({ run }: { run: GatewayRun }) {
++  return <span className="gw-badge" data-tone={category(run)}>
++    {run.recovery_required ? '待核对' : states[run.status]}
++  </span>;
++}
++
++function Tokens({ tokens }: Usage) {
++  if (!tokens) return <strong>待刷新</strong>;
++  if (tokens.input === null && tokens.output === null) return <strong>{tokens.partial ? '未知' : '无调用'}</strong>;
++  return <>
++    <strong>{count(tokens.input)} / {count(tokens.output)}</strong>
++    {tokens.partial && <small>部分用量未知</small>}
++  </>;
++}
++
++function Calls({ calls }: Pick<GatewayDiagnostics, 'calls'>) {
++  return <section>
++    <h3><Layers3 aria-hidden />模型调用 <span>{calls.length} 次</span></h3>
++    {!calls.length && <p>尚无模型调用记录。</p>}
++    {calls.map((call, i) => {
++      const price = call.usage_events.find(e => e.event_id === call.selected_cost_event_id);
++      return <details key={call.call_id} className="gw-call">
++        <summary>
++          <ChevronRight aria-hidden />
++          <span><b>{call.model}</b><small>第 {i + 1} 次 · {call.provider} · {call.usage_events.length} 条用量事件</small></span>
++          <span>{call.duration_ms === null ? '未结束' : count(call.duration_ms) + ' ms'}</span>
++          <span data-tone={call.status === 'started' ? 'active' :
++            call.status === 'succeeded' || call.status === 'cancelled' ? call.status : 'issue'}>
++            {states[call.status] ?? call.status}
++          </span>
++        </summary>
++        <div className="gw-data">
++          <p>调用 ID　<code>{call.call_id}</code></p>
++          {call.trace_id && <p>追踪 ID　<code>{call.trace_id}</code></p>}
++          <p>价格版本　{call.price_version_id ?? '未关联'}　·　确认费用　{price && price.cost !== null
++            ? amount(price.cost) + ' ' + (price.currency ?? '') : '未知'}</p>
++          {call.usage_events.map(event => <div className="gw-event" key={event.event_id}>
++            <b>{sources[event.source] ?? event.source}{event.is_estimated ? '估算' : ''} · {states[event.status] ?? event.status}</b>
++            <p>输入 {count(event.input_tokens)}　输出 {count(event.output_tokens)}　缓存 {count(event.cached_input_tokens)}</p>
++            <small>{stamp(event.created_at)}{event.event_id === price?.event_id && ' · 已采用此费用回执'}</small>
++          </div>)}
++        </div>
++      </details>;
++    })}
++  </section>;
++}
++
++function Budget({ budget }: Pick<GatewayDiagnostics, 'budget'>) {
++  return <section>
++    <h3><Wallet aria-hidden />预算
++      {budget && <span>{budget.budget_date} UTC · {budget.currency}</span>}
++    </h3>
++    {!budget ? <p>此请求没有可用的预算预留记录。</p> : <>
++      <div className="gw-budget">
++        <p>本次预留 <b>{amount(budget.reserved_amount)}</b> · {budget.status === 'reserved' ? '仍占用额度' : '已结算'}</p>
++        <p>本次确认费用 <b>{amount(budget.confirmed_cost)}</b></p>
++      </div>
++      <p>当日账户　限额 {amount(budget.account.limit)}　已入账 {amount(budget.account.spent)}　总预留 {amount(budget.account.reserved)}</p>
++      {budget.adjustments.length > 0 && <details>
++        <summary>调整记录 · {budget.adjustments.length}</summary>
++        {budget.adjustments.map((change, i) => <p key={i}>{stamp(change.created_at)}{'　'}
++          {amount(change.previous_cost)} → {amount(change.confirmed_cost)}　差额 {amount(change.delta)}</p>)}
++      </details>}
++    </>}
++  </section>;
++}
++
++function RequestDetail({ diagnostics, tokens }: { diagnostics: GatewayDiagnostics } & Usage) {
++  const { run, steps, summary } = diagnostics;
++  return <>
++    <div className="gw-line">
++      <h3>请求详情 <code>{run.request_id.slice(0, 8)}</code></h3><RunBadge run={run} />
++    </div>
++    <p className="gw-meta">{stamp(run.created_at)} · 档位 {run.model_profile ?? '未知'} · 消息{states[run.message_status ?? ''] ?? '未知'}</p>
++    {run.error_code && <p className="gw-warning"><CircleAlert aria-hidden />{run.error_code}</p>}
++    {run.recovery_required && <p className="gw-warning">本次执行已中断，需核对外部结果后再处理。</p>}
++    <div className="gw-facts">
++      <div><small>执行耗时</small><strong>{duration(run.created_at, run.finished_at)}</strong></div>
++      <div><small>已知输入 / 输出 Token</small><Tokens tokens={tokens} /></div>
++      <div><small>已确认调用费用</small><strong>{costLabel(summary)}</strong>
++        {!!summary.unknown_cost_call_count && <small>{summary.unknown_cost_call_count} 次费用未知</small>}
++      </div>
++    </div>
++    {!tokens && <p>两次读取间记录发生了变化，刷新后再核对用量。</p>}
++    <Calls calls={diagnostics.calls} />
++    <Budget budget={diagnostics.budget} />
++    <section>
++      <h3><Activity aria-hidden />执行事件 <span>步数 {run.steps} / {run.max_steps}</span></h3>
++      {steps.length === 0 && <p>暂无执行事件。</p>}
++      {steps.map(s => <div className="gw-step" key={s.sequence}>
++        <time dateTime={s.created_at}>{stamp(s.created_at).slice(-8)}</time>
++        <span>{stages[s.stage] ?? s.stage} · {states[s.status] ?? s.status}</span>
++        <span>{s.summary}</span>
++      </div>)}
++    </section>
++    <details className="gw-ids">
++      <summary>完整标识</summary>
++      <p>会话 ID　<code>{run.session_id}</code></p>
++      <p>请求 ID　<code>{run.request_id}</code></p>
++      <p>Run ID　<code>{run.run_id}</code></p>
++    </details>
++  </>;
++}
++
++export default function GatewayMonitor({ accessToken, onUnauthorized, sessionId, onClose }: Auth & { onClose: () => void }) {
++  const dialog = useRef<HTMLDialogElement>(null);
++  const [showDetail, setShowDetail] = useState(false);
++  const monitor = useGatewayMonitor(accessToken, onUnauthorized);
++  const { runs, filtered, selected, filter, pinned, detail, busy, error, updated, automatic } = monitor;
++
++  useLayoutEffect(() => {
++    const node = dialog.current!;
++    node.showModal();
++    return () => node.close();
++  }, []);
++
++  function choose(row: GatewayRun) {
++    monitor.pin(row.run_id);
++    setShowDetail(true);
++  }
++  const empty = !busy && !error && filtered.length === 0;
++  const missing = pinned && !selected && !error && !busy;
++  return <dialog className="gateway" ref={dialog} aria-labelledby="gw-title" onCancel={onClose}>
++    <div className="gw-toolbar">
++      <div>
++        <h2 id="gw-title"><Gauge aria-hidden />网关监控</h2>
++        <p>我的最近 20 次聊天请求 · 本地时间</p>
++      </div>
++      <div className="gw-actions">
++        {updated && <span><Clock3 aria-hidden />{updated.toLocaleTimeString('zh-CN', { hour12: false })}</span>}
++        <button type="button" aria-pressed={automatic} onClick={() => monitor.setAutomatic(!automatic)}
++          aria-label="自动刷新" title={automatic ? '暂停自动刷新' : '启用自动刷新'}>
++          {automatic ? <Pause aria-hidden /> : <Play aria-hidden />}{automatic ? '每 5 秒' : '已暂停'}
++        </button>
++        <button type="button" aria-label="立即刷新" title="立即刷新" onClick={monitor.refresh} disabled={busy}>
++          <RefreshCw className={busy ? 'motion-safe:animate-spin' : ''} aria-hidden />
++        </button>
++        <button type="button" aria-label="关闭网关监控" title="关闭" onClick={onClose}><X aria-hidden /></button>
++      </div>
++    </div>
++    <nav aria-label="按请求状态筛选" className="gw-filters">
++      {(Object.keys(filters) as Filter[]).map(key =>
++        <button key={key} type="button" aria-pressed={filter === key} data-tone={key}
++          onClick={() => { monitor.chooseFilter(key); setShowDetail(false); }}>
++          {filters[key]}<b>{matching(runs, key).length}</b>
++        </button>)}
++    </nav>
++    {error && <div className="gw-alert" role="alert">{error}
++      <button type="button" disabled={busy} onClick={monitor.refresh}>重试</button>
++    </div>}
++    {missing && <div className="gw-alert" role="status">已选请求已移出当前列表。
++      <button type="button" onClick={() => { monitor.pin(null); setShowDetail(false); }}>取消固定</button>
++    </div>}
++    {empty && <div className="gw-empty" role="status"><Inbox aria-hidden />
++      {runs.length ? '当前筛选下暂无请求' : '还没有聊天请求，发送消息后可在这里查看。'}
++    </div>}
++    {busy && !runs.length && !error && <div className="gw-empty" role="status">正在读取网关记录…</div>}
++    {filtered.length > 0 && <div className="gw-body" data-detail={showDetail && !!selected}>
++      <div className="gw-list" role="group" aria-label="最近的聊天请求">
++        <div className="gw-line"><b>请求列表</b>
++          <button type="button" onClick={() => monitor.pin(null)} aria-pressed={!pinned}>跟随最新</button>
++        </div>
++        {filtered.map(run => <button type="button" key={run.run_id} className="gw-row"
++          aria-current={selected?.run_id === run.run_id} onClick={() => choose(run)}>
++          <span className="gw-line"><time dateTime={run.created_at}>{stamp(run.created_at)}</time><RunBadge run={run} /></span>
++          <span className="gw-line"><code>{run.request_id.slice(0, 8)}</code>
++            {run.session_id === sessionId && <span>当前会话</span>}
++            {duration(run.created_at, run.finished_at)}</span>
++        </button>)}
++      </div>
++      <article key={selected?.run_id} aria-label="请求详情" className="gw-detail">
++        <button type="button" className="gw-back" onClick={() => setShowDetail(false)}><ArrowLeft aria-hidden />返回列表</button>
++        {detail ? <RequestDetail {...detail} /> : <p role="status">
++          {busy ? '正在读取请求详情…' : error ? '详情暂不可用' : !selected ? '请选择一条请求。' : '执行状态已变化，请刷新。'}
++        </p>}
++      </article>
++    </div>}
++  </dialog>;
++}
+diff --git a/src/hooks/useGatewayMonitor.ts b/src/hooks/useGatewayMonitor.ts
+new file mode 100644
+index 0000000..e4d985a
+--- /dev/null
++++ b/src/hooks/useGatewayMonitor.ts
+@@ -0,0 +1,102 @@
++import { useEffect, useReducer, useState } from 'react';
++import {
++  ChatApiError, getRecentRuns, getRunDiagnostics, getRunMetrics, isUnauthorizedError,
++  type GatewayDiagnostics, type GatewayRun,
++} from '../lib/api';
++import { matching, pickRun, tokenSnapshot, type Filter } from '../lib/gateway';
++
++type Detail = { diagnostics: GatewayDiagnostics; tokens: ReturnType<typeof tokenSnapshot> };
++const interval = 5_000;
++
++export default function useGatewayMonitor(accessToken: string, onUnauthorized: () => void) {
++  const [runs, setRuns] = useState<GatewayRun[]>([]);
++  const [detail, setDetail] = useState<Detail | null>(null);
++  const [filter, setFilter] = useState<Filter>('all');
++  const [pinned, pin] = useState<string | null>(null);
++  const [automatic, setAutomatic] = useState(true);
++  const [busy, setBusy] = useState(true);
++  const [error, setError] = useState('');
++  const [updated, setUpdated] = useState<Date | null>(null);
++  const [revision, refresh] = useReducer((value: number) => value + 1, 0);
++  const filtered = matching(runs, filter);
++  const selected = pickRun(filtered, pinned);
++
++  // Wait for the previous cycle to finish. Never enqueue a second timer over slow reads.
++  useEffect(() => {
++    if (!automatic || busy) return;
++    const timer = document.hidden ? undefined : window.setTimeout(refresh, interval);
++    const onVisibility = () => {
++      window.clearTimeout(timer);
++      if (!document.hidden) refresh();
++    };
++    document.addEventListener('visibilitychange', onVisibility);
++    return () => {
++      window.clearTimeout(timer);
++      document.removeEventListener('visibilitychange', onVisibility);
++    };
++  }, [automatic, busy, updated]);
++
++  useEffect(() => {
++    const controller = new AbortController();
++    const { signal } = controller;
++    let disposed = false;
++    const deadline = window.setTimeout(() => controller.abort(), 12_000);
++    async function load() {
++      setBusy(true);
++      let listed = false;
++      try {
++        const items = await getRecentRuns(accessToken, signal);
++        signal.throwIfAborted();
++        setRuns(items);
++        listed = true;
++        const candidates = matching(items, filter);
++        const target = pickRun(candidates, pinned);
++        if (target) {
++          // The list needs one read. Only inspect the selected chat, never fan out over all rows.
++          const [diagnostics, metrics] = await Promise.all([
++            getRunDiagnostics(accessToken, target, signal),
++            getRunMetrics(accessToken, target.run_id, signal),
++          ]);
++          signal.throwIfAborted();
++          const current = diagnostics.run;
++          setRuns(items.map(row => row.run_id === current.run_id ? current : row));
++          setDetail({ diagnostics, tokens: tokenSnapshot(diagnostics, metrics) });
++        } else {
++          setDetail(null);
++        }
++        setUpdated(new Date());
++        setError('');
++      } catch (cause) {
++        if (disposed) return;
++        if (isUnauthorizedError(cause)) { onUnauthorized(); return; }
++        if (!listed) setRuns([]);
++        setDetail(null);
++        const missing = cause instanceof ChatApiError && cause.status === 404;
++        setError(signal.aborted ? '读取超时，请重试。' : missing ? '记录已不可用，请刷新列表。' :
++          listed ? '暂时无法读取请求详情。' : '暂时无法读取网关记录。');
++      } finally {
++        window.clearTimeout(deadline);
++        controller.abort(); // Also stop the sibling read if one of the two requests failed.
++        if (!disposed) setBusy(false);
++      }
++    }
++    void load();
++    return () => {
++      disposed = true;
++      window.clearTimeout(deadline);
++      controller.abort();
++    };
++  }, [accessToken, filter, onUnauthorized, pinned, revision]);
++
++  function chooseFilter(next: Filter) {
++    setFilter(next);
++    pin(null);
++  }
++  return {
++    runs, filtered, selected, filter, chooseFilter, pinned, pin,
++    detail: selected && detail?.diagnostics.run.run_id === selected.run_id &&
++      detail.diagnostics.run.status === selected.status &&
++      detail.diagnostics.run.recovery_required === selected.recovery_required ? detail : null,
++    busy, error, updated, automatic, setAutomatic, refresh,
++  };
++}
+diff --git a/src/lib/api.ts b/src/lib/api.ts
+index 35be144..6347e72 100644
+--- a/src/lib/api.ts
++++ b/src/lib/api.ts
+@@ -765,3 +765,149 @@ export async function getReviewConfirmation(accessToken: string, pathId: string,
+   if (result.plan.path_id !== pathId) throw new ChatApiError('调整回执与计划不匹配。', 'protocol');
+   return result;
+ }
++
++const gatewayStatuses = ['created', 'running', 'succeeded', 'failed', 'cancelled', 'timed_out'] as const;
++export type GatewayRun = {
++  run_id: string; session_id: string; request_id: string; status: typeof gatewayStatuses[number];
++  recovery_required: boolean; created_at: string; finished_at: string | null;
++};
++type GatewayCostSummary = {
++  call_count: number; priced_call_count: number; unknown_cost_call_count: number;
++  costs_by_currency: Record<string, string>;
++};
++export type GatewayMetrics = GatewayCostSummary & {
++  run_id: string; run_kind: 'chat' | 'plan_draft'; status: GatewayRun['status'];
++  usage_known_call_count: number; unknown_usage_call_count: number;
++  known_input_tokens: number; known_output_tokens: number;
++  input_tokens: number | null; output_tokens: number | null;
++  models: string[]; price_version_ids: string[];
++};
++type GatewayUsageEvent = {
++  event_id: string; status: string; source: string; is_estimated: boolean; created_at: string;
++  input_tokens: number | null; output_tokens: number | null; cached_input_tokens: number | null;
++  cost: string | null; currency: string | null;
++};
++type GatewayCall = {
++  call_id: string; provider: string; model: string; status: string;
++  trace_id: string | null; upstream_request_id: string | null; price_version_id: string | null;
++  started_at: string; finished_at: string | null; duration_ms: number | null;
++  selected_cost_event_id: string | null; usage_events: GatewayUsageEvent[];
++};
++type GatewayBudget = {
++  status: 'reserved' | 'settled'; reserved_amount: string; confirmed_cost: string | null;
++  currency: string; budget_date: string; account: { limit: string; spent: string; reserved: string };
++  adjustments: { previous_cost: string; confirmed_cost: string; delta: string; created_at: string }[];
++};
++export type GatewayDiagnostics = {
++  run: GatewayRun & { steps: number; max_steps: number; deadline_at: string;
++    message_status: string | null; error_code: string | null; model_profile: string | null };
++  steps: { sequence: number; stage: string; status: string; summary: string; created_at: string }[];
++  calls: GatewayCall[]; budget: GatewayBudget | null; summary: GatewayCostSummary;
++};
++
++async function gatewayData(path: string, token: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
++  signal?.throwIfAborted();
++  try {
++    const payload = await responseJson(await apiFetch(path, {
++      method: 'GET', headers: headers(token), signal, cache: 'no-store',
++    }));
++    signal?.throwIfAborted();
++    if (!isRecord(payload) || payload.code !== 0 || !isRecord(payload.data))
++      throw new ChatApiError('网关响应格式无效。', 'protocol');
++    return payload.data;
++  } catch (error) {
++    // 换账号或切换请求后，迟到的 401 和响应解析错误也应按取消处理。
++    signal?.throwIfAborted();
++    throw error;
++  }
++}
++
++const isText = (v: unknown): v is string => typeof v === 'string';
++const isTimestamp = (v: unknown) => isText(v) && Number.isFinite(Date.parse(v));
++const isCount = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
++const isCurrency = (v: unknown) => isText(v) && /^[A-Z]{3}$/.test(v);
++// Decimal 可能返回 0E-12 或 1E-12。保留原始字符串，不通过浮点数转写金额。
++const isAmount = (v: unknown) => isText(v) && /^\d+(?:\.\d+)?(?:E[+-]?\d+)?$/.test(v);
++const isRunStatus = (v: unknown) => gatewayStatuses.some(status => status === v);
++
++function isGatewayRun(v: unknown): v is GatewayRun & Record<string, unknown> {
++  return isRecord(v) && isUuid(v.run_id) && isUuid(v.session_id) && isUuid(v.request_id) &&
++    isRunStatus(v.status) && typeof v.recovery_required === 'boolean' &&
++    isTimestamp(v.created_at) && (v.finished_at === null || isTimestamp(v.finished_at));
++}
++
++function isGatewaySummary(v: unknown): v is GatewayCostSummary & Record<string, unknown> {
++  return isRecord(v) && isCount(v.call_count) && isCount(v.priced_call_count) &&
++    isCount(v.unknown_cost_call_count) && v.priced_call_count + v.unknown_cost_call_count === v.call_count &&
++    isRecord(v.costs_by_currency) && Object.entries(v.costs_by_currency).every(
++      ([currency, amount]) => isCurrency(currency) && isAmount(amount));
++}
++
++function isGatewayBudget(v: unknown): v is GatewayBudget {
++  return isRecord(v) && isCurrency(v.currency) && isTimestamp(v.budget_date) && isAmount(v.reserved_amount) &&
++    ((v.status === 'reserved' && v.confirmed_cost === null) || (v.status === 'settled' && isAmount(v.confirmed_cost))) &&
++    isRecord(v.account) && isAmount(v.account.limit) && isAmount(v.account.spent) && isAmount(v.account.reserved) &&
++    Array.isArray(v.adjustments) && v.adjustments.every(row => isRecord(row) && isAmount(row.previous_cost) &&
++      isAmount(row.confirmed_cost) && isText(row.delta) && isAmount(row.delta.replace(/^-/, '')) && isTimestamp(row.created_at));
++}
++
++function isGatewayReceipt(v: unknown): v is GatewayUsageEvent {
++  return isRecord(v) && isUuid(v.event_id) && isText(v.source) && isText(v.status) &&
++    typeof v.is_estimated === 'boolean' && isTimestamp(v.created_at) &&
++    [v.input_tokens, v.output_tokens, v.cached_input_tokens].every(count => count === null || isCount(count)) &&
++    (v.currency === null || isCurrency(v.currency)) && (v.cost === null || (isAmount(v.cost) && v.currency !== null));
++}
++
++function isGatewayCall(v: unknown): v is GatewayCall {
++  if (!isRecord(v) || !isUuid(v.call_id) || !isText(v.provider) || !isText(v.model) || !isText(v.status) ||
++      ![v.trace_id, v.upstream_request_id, v.price_version_id].every(id => id === null || isText(id)) ||
++      !isTimestamp(v.started_at) || !(v.finished_at === null || isTimestamp(v.finished_at)) ||
++      !(v.duration_ms === null || isCount(v.duration_ms)) ||
++      !Array.isArray(v.usage_events) || !v.usage_events.every(isGatewayReceipt)) return false;
++  return v.selected_cost_event_id === null || v.usage_events.some(event =>
++    event.event_id === v.selected_cost_event_id && !event.is_estimated && event.cost !== null);
++}
++
++export async function getRecentRuns(accessToken: string, signal?: AbortSignal): Promise<GatewayRun[]> {
++  const { items } = await gatewayData('/api/runs/recent?limit=20', accessToken, signal);
++  if (!Array.isArray(items) || !items.every(isGatewayRun) || new Set(items.map(r => r.run_id)).size !== items.length)
++    throw new ChatApiError('最近请求列表格式无效。', 'protocol');
++  return items;
++}
++
++export async function getRunDiagnostics(accessToken: string, run: GatewayRun, signal?: AbortSignal): Promise<GatewayDiagnostics> {
++  if (!isGatewayRun(run)) throw new ChatApiError('网关请求标识无效。', 'protocol');
++  const data = await gatewayData(`/api/sessions/${run.session_id}/requests/${run.request_id}/diagnostics`, accessToken, signal);
++  const { run: current, steps, calls, budget, summary } = data;
++  if (!isGatewayRun(current) || current.run_id !== run.run_id ||
++      current.session_id !== run.session_id || current.request_id !== run.request_id)
++    throw new ChatApiError('诊断结果与请求不匹配。', 'protocol');
++  if (!isCount(current.steps) || !isCount(current.max_steps) || !isTimestamp(current.deadline_at) ||
++      ![current.message_status, current.error_code, current.model_profile].every(s => s === null || isText(s)) ||
++      !Array.isArray(steps) || !steps.every(s => isRecord(s) && isCount(s.sequence) && isText(s.stage) &&
++        isText(s.status) && isText(s.summary) && isTimestamp(s.created_at)) ||
++      !Array.isArray(calls) || !calls.every(isGatewayCall) || !isGatewaySummary(summary) ||
++      calls.length !== summary.call_count || new Set(calls.map(c => c.call_id)).size !== calls.length ||
++      calls.filter(c => c.selected_cost_event_id !== null).length !== summary.priced_call_count ||
++      (budget !== null && !isGatewayBudget(budget)))
++    throw new ChatApiError('网关请求详情格式无效。', 'protocol');
++  return data as GatewayDiagnostics;
++}
++
++export async function getRunMetrics(accessToken: string, runId: string, signal?: AbortSignal): Promise<GatewayMetrics> {
++  if (!isUuid(runId)) throw new ChatApiError('运行标识无效。', 'protocol');
++  const data = await gatewayData(`/api/runs/${runId}/metrics`, accessToken, signal);
++  if (data.run_id !== runId) throw new ChatApiError('计量结果与请求不匹配。', 'protocol');
++  const complete = data.unknown_usage_call_count === 0;
++  if (!isGatewaySummary(data) || !isRunStatus(data.status) ||
++      (data.run_kind !== 'chat' && data.run_kind !== 'plan_draft') ||
++      !isCount(data.usage_known_call_count) || !isCount(data.unknown_usage_call_count) ||
++      data.usage_known_call_count + data.unknown_usage_call_count !== data.call_count ||
++      !isCount(data.known_input_tokens) || !isCount(data.known_output_tokens) ||
++      data.input_tokens !== (complete ? data.known_input_tokens : null) ||
++      data.output_tokens !== (complete ? data.known_output_tokens : null) ||
++      !Array.isArray(data.models) || !data.models.every(isText) ||
++      !Array.isArray(data.price_version_ids) || !data.price_version_ids.every(isText))
++    throw new ChatApiError('网关计量格式无效。', 'protocol');
++  return data as GatewayMetrics;
++}
+diff --git a/src/lib/auth.tsx b/src/lib/auth.tsx
+index 54b54ba..f5e7bd3 100644
+--- a/src/lib/auth.tsx
++++ b/src/lib/auth.tsx
+@@ -38,11 +38,6 @@ function storeToken(token: string) {
+   localStorage.setItem(TOKEN_KEY, token);
+ }
+
+-// 清理 token
+-function clearToken() {
+-  localStorage.removeItem(TOKEN_KEY);
+-}
+-
+ //  读取 token
+ function readToken(): string | null {
+   return localStorage.getItem(TOKEN_KEY);
+@@ -55,6 +50,30 @@ export function AuthProvider({ children }: { children: ReactNode }) {
+   const [isLoading, setIsLoading] = useState(() => readToken() !== null);
+   const authEpoch = useRef(0);
+
++  const resetSession = useCallback(() => {
++    authEpoch.current += 1;
++    setAccessToken(null);
++    setUser(null);
++    setIsLoading(false);
++  }, []);
++
++  // 其他标签页登出或换账号时关闭旧会话。不要把新账号自动带入原页面。
++  useEffect(() => {
++    const onStorage = (event: StorageEvent) => {
++      if (event.storageArea !== localStorage || (event.key !== TOKEN_KEY && event.key !== null)) return;
++      if (readToken() !== accessToken) resetSession();
++    };
++    const onPageShow = (event: PageTransitionEvent) => {
++      if (event.persisted && readToken() !== accessToken) resetSession();
++    };
++    window.addEventListener("storage", onStorage);
++    window.addEventListener("pageshow", onPageShow);
++    return () => {
++      window.removeEventListener("storage", onStorage);
++      window.removeEventListener("pageshow", onPageShow);
++    };
++  }, [accessToken, resetSession]);
++
+   // 启动时：如果本地有 token，尝试验证有效性
+   useEffect(() => {
+     const token = readToken();
+@@ -65,14 +84,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
+
+     getProfile(token)
+       .then((profile) => {
+-        if (cancelled || epoch !== authEpoch.current) return;
++        if (cancelled || epoch !== authEpoch.current || readToken() !== token) return;
+         setAccessToken(token);
+         setUser(profile);
+       })
+       .catch(() => {
+         // token 过期或无效，清理
+-        if (!cancelled && epoch === authEpoch.current) {
+-          clearToken();
++        if (!cancelled && epoch === authEpoch.current && readToken() === token) {
++          localStorage.removeItem(TOKEN_KEY);
+           setAccessToken(null);
+           setUser(null);
+         }
+@@ -107,12 +126,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
+   }, [finishAuthentication]);
+
+   const handleLogout = useCallback(() => {
+-    authEpoch.current += 1;
+-    clearToken();
+-    setAccessToken(null);
+-    setUser(null);
+-    setIsLoading(false);
+-  }, []);
++    // 旧请求的 401 不能删除另一个标签页刚写入的凭据。
++    if (readToken() !== accessToken) return;
++    localStorage.removeItem(TOKEN_KEY);
++    resetSession();
++  }, [accessToken, resetSession]);
+
+   const value = useMemo<AuthState>(
+     () => ({
+@@ -136,4 +154,4 @@ export function useAuth(): AuthState {
+     throw new Error("useAuth 必须在 AuthProvider 内部使用");
+   }
+   return context;
+-}
+\ No newline at end of file
++}
+diff --git a/src/lib/gateway.ts b/src/lib/gateway.ts
+new file mode 100644
+index 0000000..a2666b3
+--- /dev/null
++++ b/src/lib/gateway.ts
+@@ -0,0 +1,73 @@
++import type { GatewayDiagnostics, GatewayMetrics, GatewayRun } from './api.ts';
++
++export const filters = {
++  all: '全部', active: '进行中', succeeded: '成功', issue: '异常', cancelled: '已取消',
++} as const;
++export type Filter = keyof typeof filters;
++
++export function category(run: GatewayRun): Exclude<Filter, 'all'> {
++  if (run.recovery_required) return 'issue';
++  switch (run.status) {
++    case 'created': case 'running': return 'active';
++    case 'succeeded': case 'cancelled': return run.status;
++    default: return 'issue';
++  }
++}
++
++export function matching(runs: GatewayRun[], filter: Filter) {
++  return filter === 'all' ? runs : runs.filter(run => category(run) === filter);
++}
++
++// Never show a different request when the pinned row leaves the list.
++export function pickRun(runs: GatewayRun[], pinned: string | null) {
++  return pinned ? runs.find(run => run.run_id === pinned) : runs[0];
++}
++
++// Diagnostics orders events by time and ID. Match the latest real provider receipt
++// per call, including receipts that only contain one of the two token counts.
++export function tokenSnapshot(d: GatewayDiagnostics, m: GatewayMetrics) {
++  const s = d.summary;
++  const consistent = m.run_kind === 'chat' && d.run.run_id === m.run_id && d.run.status === m.status &&
++    s.call_count === m.call_count && s.priced_call_count === m.priced_call_count &&
++    s.unknown_cost_call_count === m.unknown_cost_call_count &&
++    Object.keys(s.costs_by_currency).length === Object.keys(m.costs_by_currency).length &&
++    Object.entries(s.costs_by_currency).every(([key, cost]) => m.costs_by_currency[key] === cost);
++  if (!consistent) return null;
++  let input: number | null = null;
++  let output: number | null = null;
++  let complete = 0;
++  for (const call of d.calls) {
++    const last = call.usage_events.findLast(e => e.source === 'provider' && !e.is_estimated);
++    if (!last) continue;
++    if (last.input_tokens !== null) input = (input ?? 0) + last.input_tokens;
++    if (last.output_tokens !== null) output = (output ?? 0) + last.output_tokens;
++    if (last.input_tokens !== null && last.output_tokens !== null) complete++;
++  }
++  if ((input ?? 0) !== m.known_input_tokens || (output ?? 0) !== m.known_output_tokens ||
++      complete !== m.usage_known_call_count) return null;
++  return { input, output, partial: complete < s.call_count };
++}
++
++// Decimal strings can exceed JS Number precision or use exponent notation (e.g. 0E-12).
++export function amount(value: string | null) {
++  if (value === null) return '未知';
++  if (/^-?0(?:\.0+)?(?:e[+-]?\d+)?$/i.test(value)) return '0.00';
++  if (!value.includes('.') || /e/i.test(value)) return value;
++  const [whole, fraction] = value.split('.');
++  return whole + '.' + fraction.replace(/0+$/, '').padEnd(2, '0');
++}
++
++export function costLabel(summary: GatewayDiagnostics['summary']) {
++  if (summary.call_count === 0) return '无调用';
++  const known = Object.entries(summary.costs_by_currency).map(([currency, n]) => amount(n) + ' ' + currency);
++  if (!known.length) return '未知';
++  return known.join(' · ') + (summary.unknown_cost_call_count ? '（部分）' : '');
++}
++
++export function duration(start: string, end: string | null) {
++  if (end === null) return '未结束';
++  const ms = Date.parse(end) - Date.parse(start);
++  if (!Number.isFinite(ms) || ms < 0) return '未知';
++  if (ms < 1000) return ms + ' ms';
++  return (ms / 1000).toFixed(2) + ' 秒';
++}
+diff --git a/tests/gateway-api.test.ts b/tests/gateway-api.test.ts
+new file mode 100644
+index 0000000..8d0e439
+--- /dev/null
++++ b/tests/gateway-api.test.ts
+@@ -0,0 +1,185 @@
++import assert from 'node:assert/strict';
++import { afterEach, test } from 'node:test';
++import { amount, category, costLabel, duration, matching, pickRun, tokenSnapshot } from '../src/lib/gateway.ts';
++import {
++  ChatApiError, getRecentRuns, getRunDiagnostics, getRunMetrics,
++  type GatewayDiagnostics, type GatewayMetrics, type GatewayRun,
++} from '../src/lib/api.ts';
++
++const original = globalThis.fetch;
++afterEach(() => { globalThis.fetch = original; });
++const now = '2026-12-16T09:00:00.000000+00:00';
++const id = (n: number) => '00000000-0000-4000-8000-' + String(n).padStart(12, '0');
++const run: GatewayRun = {
++  run_id: id(1), session_id: id(2), request_id: id(3), status: 'running',
++  created_at: now, finished_at: null, recovery_required: false,
++};
++const summary = { call_count: 1, priced_call_count: 0, unknown_cost_call_count: 1, costs_by_currency: {} };
++const detail: GatewayDiagnostics = {
++  run: { ...run, steps: 1, max_steps: 3, deadline_at: now, message_status: 'streaming',
++    model_profile: 'default', error_code: null },
++  steps: [{ sequence: 1, stage: 'answer', status: 'started', summary: '开始回答', created_at: now }],
++  calls: [{
++    call_id: id(4), provider: 'local', model: 'model', status: 'started', trace_id: null,
++    price_version_id: null, upstream_request_id: null, started_at: now, finished_at: null,
++    duration_ms: null, selected_cost_event_id: null, usage_events: [],
++  }],
++  budget: { status: 'reserved', currency: 'USD', budget_date: '2026-12-16',
++    reserved_amount: '0.200000000000', confirmed_cost: null,
++    account: { limit: '10.000000000000', spent: '0E-12', reserved: '0.200000000000' }, adjustments: [] },
++  summary,
++};
++const metrics: GatewayMetrics = {
++  ...summary, run_id: run.run_id, run_kind: 'chat', status: run.status, usage_known_call_count: 0,
++  unknown_usage_call_count: 1, known_input_tokens: 9, known_output_tokens: 0,
++  input_tokens: null, output_tokens: null, models: ['model'], price_version_ids: [],
++};
++const protocol = (e: unknown) => e instanceof ChatApiError && e.source === 'protocol';
++const response = (data: unknown) => Response.json({ code: 0, data, message: 'ok' });
++function mock(data: unknown) { globalThis.fetch = async () => response(data); }
++
++test('gateway reads are authenticated, abortable GETs through the proxy with no cache', async () => {
++  const { signal } = new AbortController();
++  const replies = new Map<string, unknown>([
++    ['/api/api/runs/recent?limit=20', { items: [run] }],
++    [`/api/api/sessions/${run.session_id}/requests/${run.request_id}/diagnostics`, detail],
++    [`/api/api/runs/${run.run_id}/metrics`, metrics],
++  ]);
++  globalThis.fetch = async (url, init) => {
++    assert.equal(init?.method, 'GET');
++    assert.equal(init?.body, undefined);
++    assert.equal(init?.cache, 'no-store');
++    assert.equal(init?.signal, signal);
++    assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer fixture');
++    return response(replies.get(String(url)));
++  };
++  assert.deepEqual(await getRecentRuns('fixture', signal), [run]);
++  assert.deepEqual(await getRunDiagnostics('fixture', run, signal), detail);
++  assert.deepEqual(await getRunMetrics('fixture', run.run_id, signal), metrics);
++});
++
++test('empty list, missing reservation, and zero calls remain distinct from unknown usage', async () => {
++  mock({ items: [] });
++  assert.deepEqual(await getRecentRuns('fixture'), []);
++  const noCalls = { ...summary, call_count: 0, unknown_cost_call_count: 0 };
++  mock({ ...detail, budget: null, calls: [], summary: noCalls });
++  assert.equal((await getRunDiagnostics('fixture', run)).budget, null);
++  const draft = { ...metrics, ...noCalls, run_kind: 'plan_draft', models: [], unknown_usage_call_count: 0,
++    known_input_tokens: 0, input_tokens: 0, output_tokens: 0 };
++  mock(draft);
++  assert.deepEqual(await getRunMetrics('fixture', run.run_id), draft);
++});
++
++test('diagnostics retain selected receipts, exact decimal amounts and signed adjustments', async () => {
++  const receipt = { event_id: id(5), source: 'provider', status: 'succeeded', created_at: now,
++    input_tokens: 7, output_tokens: 2, cached_input_tokens: null, cost: '1E-12', currency: 'USD', is_estimated: false };
++  const billed = { ...summary, priced_call_count: 1, unknown_cost_call_count: 0, costs_by_currency: { USD: '1E-12' } };
++  const completed = { ...detail, run: { ...detail.run, status: 'succeeded', finished_at: now },
++    calls: [{ ...detail.calls[0], status: 'succeeded', selected_cost_event_id: receipt.event_id,
++      usage_events: [receipt], duration_ms: 0, finished_at: now, price_version_id: 'price-v1' }],
++    budget: { ...detail.budget, status: 'settled', confirmed_cost: '1E-12',
++      adjustments: [{ previous_cost: '0.000000000002', confirmed_cost: '1E-12', delta: '-1E-12', created_at: now }] },
++    summary: billed };
++  mock(completed);
++  assert.deepEqual(await getRunDiagnostics('fixture', run), completed);
++  const data = { ...metrics, ...billed, usage_known_call_count: 1, unknown_usage_call_count: 0,
++    input_tokens: 7, output_tokens: 2, known_input_tokens: 7, known_output_tokens: 2, price_version_ids: ['price-v1'] };
++  mock(data);
++  assert.deepEqual(await getRunMetrics('fixture', run.run_id), data);
++});
++
++test('rejects malformed input before fetching and refuses mismatched run identities', async () => {
++  let sent = 0;
++  globalThis.fetch = async () => { sent++; return response(null); };
++  await assert.rejects(getRunMetrics('fixture', '../recent'), protocol);
++  await assert.rejects(getRunDiagnostics('fixture', { ...run, session_id: 'not-an-id' }), protocol);
++  assert.equal(sent, 0);
++  for (const key of ['session_id', 'run_id', 'request_id']) {
++    mock({ ...detail, run: { ...detail.run, [key]: id(99) } });
++    await assert.rejects(getRunDiagnostics('fixture', run), protocol);
++  }
++  mock({ ...metrics, run_id: id(99) });
++  await assert.rejects(getRunMetrics('fixture', run.run_id), protocol);
++});
++
++test('rejects duplicate runs, malformed nested fields, invalid billing and invented totals', async () => {
++  for (const items of [[run, run], [{ ...run, run_id: 'broken' }], [{ ...run, recovery_required: 1 }]]) {
++    mock({ items });
++    await assert.rejects(getRecentRuns('fixture'), protocol);
++  }
++  for (const bad of [{ steps: [null] }, { calls: [{ ...detail.calls[0], usage_events: [{}] }] },
++    { calls: [{ ...detail.calls[0], selected_cost_event_id: id(50) }] }, { summary: { ...summary, call_count: 2 } },
++    { budget: { ...detail.budget, reserved_amount: 0.2 } }, { budget: { ...detail.budget, confirmed_cost: '0' } }]) {
++    mock({ ...detail, ...bad });
++    await assert.rejects(getRunDiagnostics('fixture', run), protocol);
++  }
++  for (const bad of [{ input_tokens: 9 }, { known_output_tokens: -1 }, { costs_by_currency: { USD: 'NaN' } },
++    { priced_call_count: 1 }, { models: [null] }]) {
++    mock({ ...metrics, ...bad });
++    await assert.rejects(getRunMetrics('fixture', run.run_id), protocol);
++  }
++});
++
++test('preserves HTTP errors and cancels stale requests even when the response body arrives late', async () => {
++  globalThis.fetch = async () => Response.json({ detail: 'expired' }, { status: 401 });
++  await assert.rejects(getRecentRuns('fixture'), (e: unknown) => e instanceof ChatApiError && e.status === 401);
++  globalThis.fetch = async () => new Response('not JSON');
++  await assert.rejects(getRecentRuns('fixture'), protocol);
++  const controller = new AbortController();
++  globalThis.fetch = async () => { controller.abort(); return response({ items: [run] }); };
++  await assert.rejects(getRecentRuns('fixture', controller.signal), { name: 'AbortError' });
++});
++
++test('an interrupted run needs review even if its stored status is running', () => {
++  const held = { ...run, run_id: id(11), recovery_required: true };
++  const failed = { ...run, run_id: id(12), status: 'timed_out' as const };
++  const runs = [run, held, failed];
++  assert.deepEqual(matching(runs, 'active'), [run]);
++  assert.deepEqual(matching(runs, 'issue'), [held, failed]);
++  assert.equal(category({ ...run, status: 'created' }), 'active');
++  assert.equal(category({ ...run, status: 'cancelled' }), 'cancelled');
++  assert.equal(pickRun(runs, null), run);
++  assert.equal(pickRun(runs, held.run_id), held);
++  assert.equal(pickRun([run], held.run_id), undefined);
++  assert.equal(pickRun([], null), undefined);
++});
++
++test('partial tokens use only the latest non-estimated provider event in each call', () => {
++  const receipt = { event_id: id(51), source: 'provider', status: 'succeeded', created_at: now,
++    input_tokens: 9, output_tokens: null, cached_input_tokens: null, cost: null, currency: null, is_estimated: false };
++  const calls = [{ ...detail.calls[0], usage_events: [
++    { ...receipt, event_id: id(50), input_tokens: 20, output_tokens: 90 }, receipt,
++    { ...receipt, event_id: id(52), input_tokens: 14, is_estimated: true },
++    { ...receipt, event_id: id(53), input_tokens: 43, source: 'transport' },
++  ] }];
++  assert.deepEqual(tokenSnapshot({ ...detail, calls }, metrics), { input: 9, output: null, partial: true });
++  const zeros = [{ ...calls[0], usage_events: [{ ...receipt, input_tokens: 0, output_tokens: 0 }] }];
++  const complete = { ...metrics, known_input_tokens: 0, input_tokens: 0, output_tokens: 0,
++    usage_known_call_count: 1, unknown_usage_call_count: 0 };
++  assert.deepEqual(tokenSnapshot({ ...detail, calls: zeros }, complete), { input: 0, output: 0, partial: false });
++  assert.deepEqual(tokenSnapshot(detail, { ...metrics, known_input_tokens: 0 }),
++    { input: null, output: null, partial: true });
++});
++
++test('do not merge stale metrics with a different receipt, version of the run, or cost', () => {
++  const base = { ...metrics, known_input_tokens: 0 };
++  assert.ok(tokenSnapshot(detail, base));
++  for (const changed of [metrics, { ...base, status: 'failed' as const }, { ...base, run_id: id(99) },
++    { ...base, priced_call_count: 1, unknown_cost_call_count: 0, costs_by_currency: { USD: '2' } }]) {
++    assert.equal(tokenSnapshot(detail, changed), null);
++  }
++});
++
++test('display unknown amounts separately from zero, preserve precision and partial totals', () => {
++  assert.equal(amount(null), '未知');
++  assert.equal(amount('0E-12'), '0.00');
++  assert.equal(amount('0.200000000000'), '0.20');
++  assert.equal(amount('-1E-12'), '-1E-12');
++  assert.equal(amount('999999999999999999.123456789001'), '999999999999999999.123456789001');
++  assert.equal(costLabel(summary), '未知');
++  assert.equal(costLabel({ ...summary, call_count: 0, unknown_cost_call_count: 0 }), '无调用');
++  assert.equal(costLabel({ ...summary, call_count: 2, priced_call_count: 1, costs_by_currency: { USD: '0E-12' } }),
++    '0.00 USD（部分）');
++  assert.equal(duration(now, null), '未结束');
++  assert.equal(duration(now, now), '0 ms');
++});

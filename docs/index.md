@@ -19,7 +19,7 @@
 | 长期记忆 | [当前记忆机制](memory_current.md) |
 | 身份与授权 | [JWT 与项目身份边界](jwt_auth.md) |
 | 反馈与评测 | [20 个学习目标评估](plan_evaluation_t7.md)、[统一组件评测](unified_evaluation.md)、[反馈回归](feedback_regression.md)、[AI 网关当前实现](ai_gateway_current.md)、[网关与评测路线](gateway_evaluation_roadmap.md) |
-| 前端聊天与计划 | [T4](plan_confirmation_t4.md)、[T5](daily_progress_t5.md)、[T6](plan_review_t6.md)、[前端补丁](../patches/) |
+| 前端聊天与计划 | [网关监控与请求诊断](ai_gateway_observability_progress.md)、[T4](plan_confirmation_t4.md)、[T5](daily_progress_t5.md)、[T6](plan_review_t6.md)、[前端补丁](../patches/) |
 
 ## 记录与学习
 
