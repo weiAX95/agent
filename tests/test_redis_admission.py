@@ -73,3 +73,16 @@ class RedisAdmissionIntegrationTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(1.15)
         result = await acquire(self.second, self.owner, second_run, 2, 1, 1_000)
         self.assertEqual((result.rpm, result.active), (2, 1))
+
+    async def test_short_lease_does_not_expire_another_workers_long_lease(self):
+        long_run, short_run, replacement = (uuid.uuid4() for _ in range(3))
+        await acquire(self.first, self.owner, long_run, 5, 2, 30_000)
+        await acquire(self.second, self.owner, short_run, 5, 2, 1_000)
+        # 超过短租约及集合清理宽限期。原长任务仍在运行，只能补一个并发名额。
+        await asyncio.sleep(2.15)
+        result = await acquire(self.second, self.owner, replacement, 5, 2, 30_000)
+        self.assertEqual((result.rpm, result.active), (3, 2))
+        with self.assertRaises(AdmissionDenied) as rejected:
+            await acquire(self.first, self.owner, uuid.uuid4(), 5, 2, 1_000)
+        self.assertEqual(rejected.exception.code, "GATEWAY_CONCURRENCY_EXCEEDED")
+        self.assertTrue(await release(self.first, self.owner, long_run))

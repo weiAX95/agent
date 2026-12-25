@@ -4,7 +4,7 @@
 
 基于 FastAPI、LangChain / LangGraph 的聊天 Agent 实验项目，探索流式响应、PostgreSQL 会话恢复与 Milvus 长期记忆。
 
-> **状态：实验阶段。** 完整 API、真实模型、PostgreSQL 与 Milvus Lite 的隔离验收，以及同版本 PostgreSQL 计划/计量快照恢复演练已有记录。独立 Milvus、全栈数据恢复、从干净环境标准部署和持续自用仍未完成。当前不作为可直接对外部署的成品。
+> **状态仍为实验阶段。** 已验证新 Python 环境和 PostgreSQL 空库启动、完整 API 与真实模型交互，以及停写后恢复 PostgreSQL、Milvus Lite 和文档归档。独立 Milvus、新主机部署、真实上游中断恢复与持续自用仍待验证。
 
 ## 项目关注的问题
 
@@ -56,7 +56,17 @@ JWT_ACCESS_TOKEN_EXPIRE_MINUTES=15
 
 缺少这些 JWT 配置时 API 无法正常启动。
 
-启动前先准备项目基础 schema，并按依赖执行 [migrations](migrations/) 中适用的版本化 SQL。Run、计量账本、计划确认、进展和复盘回执等表不由启动时的 `create_all` 代替迁移；缺少必需表、列或约束时，API 会拒绝启动。现有隔离验收使用先建 ORM schema、再应用迁移的方式，不能据此宣称从空环境标准建库流程已验。备份与恢复前提见 [操作说明](docs/backup_restore.md)。
+向量存储二选一。连接独立服务时设置 `MILVUS_URI=http://localhost:19530`。本地单进程试用时只设 `MILVUS_LITE_PATH=./output/agent.db`，先创建父目录。PyMilvus 会在导入时把 `MILVUS_URI` 当成服务器地址，不能用它配置本地路径。Lite 3.2.1 在这里使用整个目录保存数据。
+
+首次安装请先用 PostgreSQL 管理工具从 `template0` 创建项目专用空库，确保应用角色能在 `public` 建表。以下示例中的库名 `agent` 必须和 `DATABASE_URL` 以及实际连接的库一致。第一条 Python 命令只检查，第二条在一个事务内建 4 张基础表并执行 13 份迁移。
+
+```bash
+mkdir -p output
+python -m tools.bootstrap_database --database agent
+python -m tools.bootstrap_database --database agent --apply
+```
+
+初始化命令会拒绝已有业务对象的库。已有部署请按版本执行相应的 [SQL 迁移](migrations/)。从备份恢复请直接按[恢复步骤](docs/backup_restore.md)操作，恢复前不运行初始化命令。首次启动 API 会补齐其余 6 张业务表、聊天模型档位列和 checkpoint 表。
 
 在 schema 已准备好的环境中启动 API：
 
@@ -129,7 +139,7 @@ python -m unittest discover -s tests -p 'test_chat_api.py'
 
 `test_stream_recovery.py` 使用假模型验证 SSE 生成失败、checkpoint 清理、同会话重试，以及完整回答后记忆更新失败的边界。现有 `test_gemini.py`、`test_search.py` 等脚本可能在导入时访问外部服务，请使用上面的定向命令，避免直接执行全量 `unittest discover` 或 pytest 默认收集。
 
-GitHub Actions 在每次 push 和 pull request 时运行 [离线回归工作流](.github/workflows/offline-regression.yml)，当前包含 35 条定向 `unittest discover` 命令，其中知识库测试按通配符收集。[统一评估工作流](.github/workflows/unified-evaluation.yml) 另运行记忆依赖边界和统一评估测试，并生成报告；命令失败不再被忽略。这些 CI 使用假模型和隔离 SQLite，不连接真实模型或 Milvus；需要 PostgreSQL 的可选测试没有配置测试库时跳过。
+GitHub Actions 在每次 push 和 pull request 时运行 [离线回归工作流](.github/workflows/offline-regression.yml)，当前包含 35 条定向 `unittest discover` 命令，其中知识库测试按通配符收集。[统一评估工作流](.github/workflows/unified-evaluation.yml) 另运行记忆依赖边界和统一评估测试，并生成报告；命令失败不再被忽略。这些 CI 使用假模型和隔离 SQLite，不连接真实模型或 Milvus；需要 PostgreSQL 的可选测试没有配置测试库时跳过。 [PostgreSQL 初始化工作流](.github/workflows/postgres-bootstrap.yml) 会单独启动 PostgreSQL 18，验证空库初始化、拒绝重复执行和失败回滚。
 
 [T1 完整 API 报告](docs/t1_full_api_acceptance_20261205.md) 已记录真实模型、隔离 PostgreSQL 18 与 Milvus Lite 下的登录、流式聊天、记忆保存/改名/跨会话召回、双用户隔离和进程重启后续聊；T4～T6 另有真实模型与浏览器流程记录。这些环境先准备 ORM schema 再应用迁移，不代表独立 Milvus 服务或标准部署通过。
 
@@ -137,7 +147,9 @@ GitHub Actions 在每次 push 和 pull request 时运行 [离线回归工作流]
 
 2026-12-11 的 [PostgreSQL 恢复演练](docs/postgres_restore_drill_20261211.md) 将快照恢复到同版本 PostgreSQL 18.6 的新空库；启动应用前，全部 29 张表的数据与源归档一致。正式 API 的原账号登录、16 份计划/确认重放、20 份计量和双用户隔离均通过，没有新增模型调用；清理探针后再次全表比较一致。详细字段、用量和证据范围见演练记录，隔离服务已停止。
 
-本次完整应用使用全新空 Milvus Lite 作为启动依赖，没有恢复 Milvus 数据；源快照的聊天、checkpoint、预算和知识数据均为空，未验证这些非空数据的恢复。此结果只覆盖该计划/计量快照，不代表 T8 或全栈恢复完成。
+12 月 11 日的快照中，聊天、checkpoint、预算和知识数据为空。[12 月 13 日非空恢复记录](docs/nonempty_restore_drill_20261213.md) 另行验证了 29 张表的 102 行数据、两条记忆、一个知识块、文档归档、跨用户隔离与原请求重放，并用新请求验证了恢复后续聊。
+
+[12 月 16 日在途恢复演练](docs/backup_restore.md#执行中断与并发租约)用本机模拟上游验证了进程中断后原请求没有重发，未知费用继续预留。切换到空 Redis 后，其他会话可以立即获得并发名额。查看单次请求的步骤、计量和预算，见[网关诊断入口](docs/ai_gateway_m4_progress.md#在哪里查看一次请求)。
 
 ## 当前边界
 
@@ -145,7 +157,7 @@ GitHub Actions 在每次 push 和 pull request 时运行 [离线回归工作流]
 - 旧版 `InMemorySaver` 中的历史不会自动迁移到 PostgreSQL；新部署从新的 checkpoint 开始。
 - 当前 `/api/chat` 用独立连接池的 PostgreSQL session advisory lock 互斥同一会话；高并发延迟、多进程与进程退出边界仍需在真实负载下验证。checkpoint 写入与 `ChatLog` 提交使用不同连接和事务，因此日志提交失败时，checkpoint 可能已经更新；需要按业务要求补偿或重试。
 - `examples/agent/graph.py` 是独立的 Graph 学习入口，不使用 API 的会话持久化流程；不要把它的示例行为当作 `/api/chat` 的验收结果。
-- 独立 Milvus、非空会话/记忆/预算/知识数据恢复、标准部署、负载与持续自用仍待验证。已完成的 PostgreSQL 演练范围见 [记录](docs/postgres_restore_drill_20261211.md)；已有备份文件或 `/health` 成功不能单独作为恢复通过的结论。
+- 新 Python 环境和空库启动使用了已有的 Docker 与 BGE 模型。独立 Milvus、生产角色和密钥、真实供应商迟到回执、负载与持续自用仍待验证。
 
 ## 项目文档
 

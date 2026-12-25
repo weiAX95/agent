@@ -1,13 +1,14 @@
 """HTTP schema, dependency lifetime, ownership and request-id regressions."""
 
 import asyncio
+import json
 import unittest
 import uuid
 
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 
-from api.models import ChatMessage, ChatSession
+from api.models import AgentRun, ChatLog, ChatMessage, ChatSession
 from api.redis_admission import AdmissionDenied
 from chat_api_fixture import MemoryLockPool, make_app
 import test_chat_storage as fixtures
@@ -16,6 +17,106 @@ import test_chat_storage as fixtures
 class ChatApiTests(unittest.IsolatedAsyncioTestCase):
     asyncSetUp = fixtures.ChatStorageTests.asyncSetUp
     asyncTearDown = fixtures.ChatStorageTests.asyncTearDown
+
+    async def check_terminal_after_admission_rollback(self, model_status):
+        expected_event = "done" if model_status == "done" else "stopped"
+        expected_message = "completed" if model_status == "done" else "stopped"
+        expected_run = "succeeded" if model_status == "done" else "cancelled"
+        memory_status = "unchanged" if model_status == "done" else "skipped"
+        answer = "已提交的完整回答" if model_status == "done" else "已提交的部分回答"
+        finishing, allow_finish = asyncio.Event(), asyncio.Event()
+        timeline, cleanup_run_states, model_calls = [], [], []
+        pool = MemoryLockPool()
+
+        class Admission:
+            async def admit(self, _db, _run_id, _owner_id, _timeout):
+                timeline.append("admit")
+
+            async def after_execution(self, db, run_id, _owner_id):
+                timeline.append("cleanup_started")
+                # A real SELECT begins the transaction, just as production cleanup
+                # reads the terminal Run before rollback. Rollback expires the
+                # request session's loaded assistant even with expire_on_commit=False.
+                run = await db.scalar(select(AgentRun).where(AgentRun.id == run_id))
+                cleanup_run_states.append(run.status)
+                await db.rollback()
+                timeline.append("cleanup_rolled_back")
+                finishing.set()
+                await allow_finish.wait()
+                timeline.append("cleanup_finished")
+
+        async def model(**kwargs):
+            model_calls.append(kwargs["request_id"] if "request_id" in kwargs else kwargs["session_id"])
+            timeline.append("model")
+            await kwargs["on_token"](answer)
+            return model_status, answer, memory_status
+
+        app = make_app(self.factory, pool, model, Admission())
+
+        async def observed_app(scope, receive, send):
+            async def observed_send(message):
+                if message["type"] == "http.response.body":
+                    body = message.get("body", b"").decode("utf-8")
+                    for name in ("done", "stopped", "error"):
+                        if body.startswith("event: " + name + "\n"):
+                            timeline.append("sse:" + name)
+                await send(message)
+            await app(scope, receive, observed_send)
+
+        request_id = uuid.uuid4()
+        payload = {"session_id": str(self.session.id), "request_id": str(request_id), "message": "问题"}
+        async with AsyncClient(transport=ASGITransport(app=observed_app), base_url="http://test") as client:
+            request = asyncio.create_task(client.post(
+                "/api/chat", headers={"x-test-user": str(self.owner)}, json=payload,
+            ))
+            try:
+                await asyncio.wait_for(finishing.wait(), 2)
+                self.assertFalse(request.done())
+                self.assertFalse(any(step.startswith("sse:") for step in timeline))
+                async with self.factory() as reader:
+                    stored_message = await reader.scalar(select(ChatMessage).where(
+                        ChatMessage.request_id == request_id, ChatMessage.role == "assistant"))
+                    stored_run = await reader.scalar(select(AgentRun).where(AgentRun.request_id == request_id))
+                    self.assertEqual((stored_message.status, stored_message.content, stored_message.memory_status),
+                                     (expected_message, answer, memory_status))
+                    self.assertEqual(stored_run.status, expected_run)
+            finally:
+                allow_finish.set()
+                response = await asyncio.wait_for(request, 2)
+
+        self.assertEqual(response.status_code, 200)
+        terminal = []
+        for frame in response.text.split("\n\n"):
+            name = next((line.removeprefix("event: ") for line in frame.splitlines()
+                         if line.startswith("event: ")), None)
+            if name in {"done", "stopped", "error"}:
+                data = next(line.removeprefix("data: ") for line in frame.splitlines()
+                            if line.startswith("data: "))
+                terminal.append((name, json.loads(data)))
+        self.assertEqual([(name, data.get("code")) for name, data in terminal], [(expected_event, None)])
+        result = terminal[0][1]
+        self.assertEqual(result["request_id"], str(request_id))
+        self.assertEqual(result["session_id"], payload["session_id"])
+        self.assertEqual(result["memory_status"], memory_status)
+        expected_answer = answer + ("\n\n[本轮已停止生成]" if model_status == "stopped" else "")
+        self.assertEqual(result["answer"], expected_answer)
+        self.assertEqual(cleanup_run_states, [expected_run])
+        self.assertLess(timeline.index("cleanup_finished"), timeline.index("sse:" + expected_event))
+        self.assertEqual(len(model_calls), 1)
+        self.assertEqual((pool.keys, pool.borrowed), (set(), 0))
+        async with self.factory() as reader:
+            message = await reader.get(ChatMessage, uuid.UUID(result["message_id"]))
+            run = await reader.scalar(select(AgentRun).where(AgentRun.request_id == request_id))
+            log = await reader.get(ChatLog, uuid.UUID(result["chat_log_id"]))
+            self.assertEqual((message.status, message.content, run.status),
+                             (expected_message, answer, expected_run))
+            self.assertEqual(log.answer, result["answer"])
+
+    async def test_completed_terminal_survives_admission_cleanup_rollback(self):
+        await self.check_terminal_after_admission_rollback("done")
+
+    async def test_stopped_terminal_survives_admission_cleanup_rollback(self):
+        await self.check_terminal_after_admission_rollback("stopped")
 
     async def test_gateway_admission_precedes_model_and_finalizes_after_run(self):
         steps = []
