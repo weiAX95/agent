@@ -1,20 +1,22 @@
-"""聊天 Run 在模型发送前申请共享准入和持久预算。"""
+"""聊天和计划草稿 Run 在模型发送前申请共享准入和持久预算。"""
 
 import logging
 import math
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC
 from decimal import Decimal
 
 import anyio
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from api.budget_storage import reserve_run_budget, settle_run_budget_from_usage
+from api.admission_storage import record_admission
+from api.budget_storage import BudgetNotConfigured, reserve_run_budget, settle_run_budget_from_usage
 from api.models import AgentRun
-from api.redis_admission import RedisEvaluator, acquire, release
-from src.agent.budget_policy import BudgetSnapshot, validate_amount
+from api.redis_admission import AdmissionDenied, AdmissionUnavailable, RedisEvaluator, acquire, release
+from src.agent.budget_policy import BudgetExceeded, BudgetSnapshot, validate_amount
 from src.agent.run_policy import RunStatus
 
 logger = logging.getLogger(__name__)
@@ -46,24 +48,39 @@ class RunAdmission:
 
     async def admit(self, db: AsyncSession, run_id: uuid.UUID, owner_id: uuid.UUID,
                     timeout_seconds: float) -> None:
-        """先占 Redis 租约，再提交数据库预留；任何预留失败释放租约。"""
+        """先通过 Redis 快速检查，再按用户核对持久窗口并预留预算。"""
         lease_ms = min(3_660_000, max(1_000, math.ceil(timeout_seconds * 1000) + 60_000))
-        await acquire(self.redis, owner_id, run_id, self.policy.rpm_limit,
-                      self.policy.concurrent_limit, lease_ms)
+        grant = await acquire(self.redis, owner_id, run_id, self.policy.rpm_limit,
+                              self.policy.concurrent_limit, lease_ms)
         try:
-            await reserve_run_budget(
-                db, run_id, owner_id, self.policy.currency,
-                datetime.now(UTC).date(), self.policy.reservation_amount,
+            entry = await record_admission(
+                db, run_id, owner_id, self.policy.rpm_limit, self.policy.concurrent_limit,
+                lease_ms, reused=grant.reused,
             )
+            try:
+                # 预算拒绝时只回滚预留，保留已消耗的 RPM。
+                async with db.begin_nested():
+                    await reserve_run_budget(
+                        db, run_id, owner_id, self.policy.currency,
+                        entry.admitted_at.astimezone(UTC).date(), self.policy.reservation_amount,
+                    )
+            except (BudgetNotConfigured, BudgetExceeded):
+                entry.lease_until = None
+                await db.commit()
+                raise
             await db.commit()
-        except BaseException:
-            await db.rollback()
+        except BaseException as exc:
             with anyio.CancelScope(shield=True):
-                try:
-                    await release(self.redis, owner_id, run_id)
-                except Exception:
-                    # 租约 TTL 兜底；保留原始预算错误供调用方判断。
-                    logger.exception("Could not release rejected gateway lease; run_id=%s", run_id)
+                await db.rollback()
+                if not grant.reused:
+                    try:
+                        await release(self.redis, owner_id, run_id,
+                                      withdraw=isinstance(exc, AdmissionDenied))
+                    except Exception:
+                        # 租约 TTL 兜底；保留原始错误供调用方判断。
+                        logger.exception("Could not release rejected gateway lease; run_id=%s", run_id)
+            if isinstance(exc, SQLAlchemyError):
+                raise AdmissionUnavailable(AdmissionUnavailable.code) from exc
             raise
 
     async def after_execution(self, db: AsyncSession, run_id: uuid.UUID,

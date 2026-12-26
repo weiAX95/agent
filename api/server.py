@@ -81,7 +81,7 @@ async def lifespan(app: FastAPI):
                             "gateway_price_versions", "gateway_model_calls", "gateway_usage_events",
                             "gateway_call_reconciliations",
                             "gateway_budget_accounts", "gateway_budget_reservations",
-                            "gateway_budget_adjustments",
+                            "gateway_budget_adjustments", "gateway_run_admissions",
                             "plan_draft_confirmations",
                             "task_progress_entries",
                             "plan_review_confirmations",
@@ -123,6 +123,15 @@ async def lifespan(app: FastAPI):
                 "AND to_regclass('public.gateway_budget_adjustments') IS NOT NULL"
             )):
                 raise RuntimeError("请先执行 migrations/20261124_gateway_budget_reservations.sql")
+            # 准入关闭时兼容旧库。启用时必须先完成版本迁移和历史预留回填。
+            if gateway_policy and not await conn.scalar(text(
+                "SELECT EXISTS (SELECT 1 FROM pg_constraint WHERE "
+                "conrelid = to_regclass('public.gateway_run_admissions') "
+                "AND conname = 'ck_gateway_admission_lease' AND convalidated) "
+                "AND to_regclass('public.ix_gateway_admissions_owner_time') IS NOT NULL "
+                "AND to_regclass('public.ix_gateway_admissions_owner_lease') IS NOT NULL"
+            )):
+                raise RuntimeError("请先执行 migrations/20261224_gateway_run_admissions.sql")
             if not await conn.scalar(text(
                 "SELECT to_regclass('public.plan_draft_confirmations') IS NOT NULL "
                 "AND EXISTS (SELECT 1 FROM pg_constraint WHERE "

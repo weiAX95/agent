@@ -4,6 +4,7 @@ import asyncio
 import os
 import unittest
 import uuid
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -20,7 +21,8 @@ from api.models import (
     GatewayBudgetAdjustment, GatewayBudgetReservation, GatewayModelCall,
     GatewayPriceVersion, GatewayUsageEvent, User,
 )
-from api.run_storage import new_run, transition_run
+from api.redis_admission import AdmissionDenied, _keys
+from api.run_storage import new_plan_draft_run, new_run, transition_run
 from api.usage_storage import record_usage_receipt, start_model_call
 from api.usage_attempt_sink import DatabaseAttemptSink
 from api.run_admission import GatewayAdmissionPolicy, RunAdmission
@@ -38,7 +40,8 @@ DB_URL = os.getenv("BUDGET_TEST_POSTGRES_URL")
     "仅在一次性 gateway_m4_test 数据库运行",
 )
 class BudgetPostgresTests(unittest.IsolatedAsyncioTestCase):
-    async def test_migration_and_parallel_reservation(self):
+    @asynccontextmanager
+    async def database(self):
         if make_url(DB_URL).database != "gateway_m4_test":
             raise ValueError("预算并发测试仅允许 gateway_m4_test 数据库")
         engine = create_async_engine(DB_URL)
@@ -49,16 +52,23 @@ class BudgetPostgresTests(unittest.IsolatedAsyncioTestCase):
                               AgentRun.__table__, GatewayPriceVersion.__table__,
                               GatewayModelCall.__table__, GatewayUsageEvent.__table__):
                     await connection.run_sync(table.create, checkfirst=True)
-                migration = Path("migrations/20261124_gateway_budget_reservations.sql").read_text()
                 driver = (await connection.get_raw_connection()).driver_connection
-                for _ in range(2):
-                    await driver.execute(migration)
+                for name in ("20261124_gateway_budget_reservations.sql",
+                             "20261224_gateway_run_admissions.sql"):
+                    migration = (Path("migrations") / name).read_text()
+                    for _ in range(2):
+                        await driver.execute(migration)
                 for name in ("gateway_budget_accounts", "gateway_budget_reservations",
-                             "gateway_budget_adjustments"):
+                             "gateway_budget_adjustments", "gateway_run_admissions"):
                     self.assertIsNotNone(await connection.scalar(text(
                         "SELECT to_regclass(:name)"), {"name": f"public.{name}"}))
 
-            sessions = async_sessionmaker(engine, expire_on_commit=False)
+            yield async_sessionmaker(engine, expire_on_commit=False)
+        finally:
+            await engine.dispose()
+
+    async def test_migration_and_parallel_reservation(self):
+        async with self.database() as sessions:
             owner, session_id = uuid.uuid4(), uuid.uuid4()
             today = datetime.now(UTC).date()
             async with sessions() as db:
@@ -192,5 +202,83 @@ class BudgetPostgresTests(unittest.IsolatedAsyncioTestCase):
 
             provisioned = await asyncio.gather(provision(), provision())
             self.assertEqual(provisioned[0], provisioned[1])
-        finally:
-            await engine.dispose()
+
+    @unittest.skipUnless(os.getenv("ADMISSION_TEST_REDIS_URL") and os.getenv("REDIS_TEST_URL"),
+                         "需要两个隔离的 Redis 逻辑库")
+    async def test_split_redis_shares_concurrency_rpm_and_budget(self):
+        clients = [Redis.from_url(os.environ[name], decode_responses=True)
+                   for name in ("ADMISSION_TEST_REDIS_URL", "REDIS_TEST_URL")]
+        for client in clients:
+            self.addAsyncCleanup(client.aclose)
+        policy = GatewayAdmissionPolicy(3, 1, "USD", Decimal("3"))
+        gates = [RunAdmission(client, policy) for client in clients]
+        owner, sid, mid, request = (uuid.uuid4() for _ in range(4))
+        rpm, leases = _keys(owner)
+        async with self.database() as sessions:
+            async with sessions() as db:
+                db.add(User(id=owner, username=f"split-{owner}", hashed_password="test"))
+                await db.flush()
+                account = await provision_budget_account(
+                    db, owner, "USD", datetime.now(UTC).date(), Decimal("10"))
+                db.add(ChatSession(id=sid, owner_id=owner, title="分库", checkpoint_thread_id=str(sid)))
+                await db.flush()
+                db.add(ChatMessage(id=mid, session_id=sid, request_id=request, seq=1,
+                                   role="assistant", status="streaming", content=""))
+                await db.flush()
+                runs = [new_run(owner, sid, request, mid, RunLimits())]
+                runs.extend(new_plan_draft_run(owner, uuid.uuid4(), RunLimits()) for _ in range(4))
+                db.add_all(runs)
+                await db.flush()
+                for run in runs:
+                    self.assertTrue(await transition_run(db, run.id, RunStatus.CREATED, RunStatus.RUNNING))
+                await db.commit()
+
+            # 两个会话各自取得数据库连接后再同步申请，避免连接初始化把竞争变成先后请求。
+            ready = asyncio.Barrier(2)
+
+            async def race(i):
+                async with sessions() as db:
+                    await db.connection()
+                    await asyncio.wait_for(ready.wait(), timeout=10)
+                    try:
+                        await gates[i].admit(db, runs[i].id, owner, 60)
+                    except AdmissionDenied as exc:
+                        return exc.code
+
+            async def finish(gate, run):
+                async with sessions() as db:
+                    self.assertTrue(await transition_run(db, run.id, RunStatus.RUNNING, RunStatus.CANCELLED))
+                    await db.commit()
+                    await gate.after_execution(db, run.id, owner)
+
+            # 两个 Redis 逻辑库中的聊天与草稿共用同一用户的并发名额。
+            outcomes = await asyncio.gather(race(0), race(1))
+            self.assertCountEqual(outcomes, [None, "GATEWAY_CONCURRENCY_EXCEEDED"])
+            winner = outcomes.index(None)
+            other = 1 - winner
+            self.assertEqual(await clients[winner].zrange(leases, 0, -1), [str(runs[winner].id)])
+            self.assertEqual(await clients[other].zcard(leases), 0)
+            async with sessions() as db:
+                self.assertEqual((await db.get(GatewayBudgetAccount, account.id)).reserved_amount, 3)
+                self.assertEqual((await db.scalars(select(GatewayBudgetReservation.run_id).where(
+                    GatewayBudgetReservation.account_id == account.id))).all(), [runs[winner].id])
+
+            await finish(gates[winner], runs[winner])
+            async with sessions() as db:
+                await gates[other].admit(db, runs[2].id, owner, 60)
+            await finish(gates[other], runs[2])
+
+            # 第三次因预算不足释放租约，但仍消耗 RPM，切回另一个库也不能再次申请。
+            costly = RunAdmission(clients[winner], GatewayAdmissionPolicy(3, 1, "USD", Decimal("11")))
+            async with sessions() as db:
+                with self.assertRaises(BudgetExceeded):
+                    await costly.admit(db, runs[3].id, owner, 60)
+            self.assertLess(await clients[other].zcard(rpm), policy.rpm_limit)
+            async with sessions() as db:
+                with self.assertRaises(AdmissionDenied) as rejected:
+                    await gates[other].admit(db, runs[4].id, owner, 60)
+                self.assertEqual(rejected.exception.code, "GATEWAY_RPM_EXCEEDED")
+                stored = await db.get(GatewayBudgetAccount, account.id)
+                self.assertEqual((stored.reserved_amount, stored.spent_amount), (0, 0))
+            for client in clients:
+                self.assertEqual(await client.zcard(leases), 0)

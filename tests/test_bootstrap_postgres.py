@@ -5,9 +5,11 @@ import subprocess
 import sys
 import unittest
 from unittest.mock import patch
+from uuid import uuid4
 
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import IntegrityError
 
 from tools import bootstrap_database as bootstrap
 
@@ -84,7 +86,11 @@ class BootstrapPostgresTests(unittest.TestCase):
     def test_fresh_schema_enforces_ledger_and_rejects_reinitialization(self):
         bootstrap.initialize(self.conn, DB_NAME, apply=True)
         schema = inspect(self.conn)
-        self.assertEqual(len(schema.get_table_names(schema="public")), 19)
+        self.assertEqual(len(schema.get_table_names(schema="public")), 20)
+        self.assertEqual(schema.get_pk_constraint("gateway_run_admissions")["constrained_columns"],
+                         ["run_id"])
+        self.assertEqual({tuple(i["column_names"]) for i in schema.get_indexes("gateway_run_admissions")},
+                         {("owner_id", "admitted_at"), ("owner_id", "lease_until")})
         columns = {c["name"]: c for c in schema.get_columns("agent_runs")}
         self.assertTrue(columns["session_id"]["nullable"])
         self.assertTrue(columns["assistant_message_id"]["nullable"])
@@ -101,3 +107,60 @@ class BootstrapPostgresTests(unittest.TestCase):
         })
         with self.assertRaisesRegex(ValueError, "非空"):
             bootstrap.initialize(self.conn, DB_NAME, apply=True)
+
+    def test_admission_migration_backfills_only_live_windows_and_preserves_existing_rows(self):
+        # 用迁移前的库模拟升级。所有数据随本用例的事务一起回滚。
+        migration = "20261224_gateway_run_admissions.sql"
+        with patch.object(bootstrap, "MIGRATIONS", bootstrap.MIGRATIONS[:bootstrap.MIGRATIONS.index(migration)]):
+            bootstrap.initialize(self.conn, DB_NAME, apply=True)
+        owner, account = uuid4(), uuid4()
+        self.conn.execute(text("""
+            INSERT INTO users (id, username, hashed_password, is_active)
+            VALUES (:owner, 'admission-upgrade', 'unused', true)
+        """), {"owner": owner})
+        self.conn.execute(text("""
+            INSERT INTO gateway_budget_accounts (id, owner_id, currency, budget_date, limit_amount)
+            VALUES (:account, :owner, 'USD', current_date, 100)
+        """), {"account": account, "owner": owner})
+
+        def add_reservation(status, age):
+            run = uuid4()
+            self.conn.execute(text("""
+                INSERT INTO agent_runs (id, owner_id, request_id, run_kind, status, max_steps,
+                                        recovery_required, deadline_at)
+                VALUES (:run, :owner, :request, 'plan_draft', :status, 1, :recovery,
+                        now() + interval '1200 seconds' - :age * interval '1 second')
+            """), {"run": run, "owner": owner, "request": uuid4(), "status": status,
+                   "recovery": status == "running", "age": age})
+            self.conn.execute(text("""
+                INSERT INTO gateway_budget_reservations
+                    (id, run_id, account_id, reserved_amount, status, confirmed_cost, created_at)
+                VALUES (:id, :run, :account, 1, :status, :cost, now() - :age * interval '1 second')
+            """), {"id": uuid4(), "run": run, "account": account, "age": age,
+                   "status": "settled" if status == "succeeded" else "reserved",
+                   "cost": 0 if status == "succeeded" else None})
+            return run
+
+        recent = add_reservation("succeeded", 5)
+        active = add_reservation("running", 90)
+        add_reservation("succeeded", 90)
+        add_reservation("running", 4000)
+        sql = (bootstrap.ROOT / "migrations" / migration).read_text(encoding="utf-8")
+        self.conn.exec_driver_sql(sql)
+        rows = self.conn.execute(text("""
+            SELECT run_id, owner_id, lease_until - admitted_at AS duration
+            FROM gateway_run_admissions
+        """)).all()
+        self.assertEqual({row.run_id for row in rows}, {recent, active})
+        self.assertTrue(all(row.owner_id == owner for row in rows))
+        durations = {row.run_id: row.duration for row in rows}
+        self.assertIsNone(durations[recent])
+        self.assertEqual(durations[active].total_seconds(), 3660)
+
+        with self.assertRaises(IntegrityError), self.conn.begin_nested():
+            self.conn.exec_driver_sql("UPDATE gateway_run_admissions SET lease_until = admitted_at")
+        self.conn.exec_driver_sql("UPDATE gateway_run_admissions SET lease_until = NULL")
+        self.conn.exec_driver_sql(sql)
+        self.assertEqual(self.conn.exec_driver_sql(
+            "SELECT count(*) FROM gateway_run_admissions WHERE lease_until IS NULL"
+        ).scalar_one(), 2)

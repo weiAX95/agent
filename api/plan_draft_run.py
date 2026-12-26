@@ -40,10 +40,12 @@ async def generate_metered_plan_draft(
     limits = RunLimits(max_steps=1, timeout_seconds=PLAN_DRAFT_TIMEOUT_SECONDS)
     execution = PlanDraftExecution(time.monotonic() + limits.timeout_seconds)
     run = new_plan_draft_run(owner_id, uuid.uuid4(), limits)
+    # 准入失败时回滚会使 ORM 属性过期，终态写入和异常日志都使用预先保存的 ID。
+    run_id = run.id
     try:
         db.add(run)
         await db.commit()
-        if not await transition_run(db, run.id, RunStatus.CREATED, RunStatus.RUNNING):
+        if not await transition_run(db, run_id, RunStatus.CREATED, RunStatus.RUNNING):
             raise PlanDraftRunStateError("计划草稿 Run 无法启动")
         await db.commit()
     except BaseException:
@@ -54,11 +56,11 @@ async def generate_metered_plan_draft(
     terminal = RunStatus.FAILED
     try:
         if on_run_started is not None:
-            on_run_started(run.id)
+            on_run_started(run_id)
         if admission is not None:
-            await admission.admit(db, run.id, owner_id, limits.timeout_seconds)
+            await admission.admit(db, run_id, owner_id, limits.timeout_seconds)
             admitted = True
-        token = active_metered_run.set(MeteredRun(run.id, owner_id, trace_id))
+        token = active_metered_run.set(MeteredRun(run_id, owner_id, trace_id))
         execution_token = active_plan_draft_execution.set(execution)
         try:
             execution.check_active()
@@ -87,7 +89,7 @@ async def generate_metered_plan_draft(
             active_plan_draft_execution.reset(execution_token)
             active_metered_run.reset(token)
         terminal = RunStatus.SUCCEEDED
-        return draft, run.id
+        return draft, run_id
     except asyncio.CancelledError:
         execution.cancelled.set()
         terminal = RunStatus.CANCELLED
@@ -100,12 +102,12 @@ async def generate_metered_plan_draft(
         # 客户端取消也要先提交终态，再结算并释放 Redis 租约。
         with anyio.CancelScope(shield=True):
             try:
-                if not await transition_run(db, run.id, RunStatus.RUNNING, terminal):
+                if not await transition_run(db, run_id, RunStatus.RUNNING, terminal):
                     raise PlanDraftRunStateError("计划草稿 Run 终态待核对")
                 await db.commit()
                 if admitted:
-                    await admission.after_execution(db, run.id, owner_id)
+                    await admission.after_execution(db, run_id, owner_id)
             except BaseException as exc:
                 await db.rollback()
-                logger.exception("Plan draft finalization needs review; run_id=%s", run.id)
+                logger.exception("Plan draft finalization needs review; run_id=%s", run_id)
                 raise PlanDraftRunStateError("计划草稿执行状态待核对") from exc
