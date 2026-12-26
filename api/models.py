@@ -171,6 +171,27 @@ class AgentRunReconciliation(Base):
     )
 
 
+class GatewayRunAdmission(Base):
+    """跨 Redis 的准入记录。预算拒绝仍计入请求窗口，但不占并发租约。"""
+
+    __tablename__ = "gateway_run_admissions"
+    __table_args__ = (
+        CheckConstraint("lease_until IS NULL OR lease_until > admitted_at",
+                        name="ck_gateway_admission_lease"),
+        Index("ix_gateway_admissions_owner_time", "owner_id", "admitted_at"),
+        Index("ix_gateway_admissions_owner_lease", "owner_id", "lease_until"),
+    )
+
+    run_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("agent_runs.id", ondelete="RESTRICT"), primary_key=True,
+    )
+    owner_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"), nullable=False,
+    )
+    admitted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class GatewayPriceVersion(Base):
     """按版本保存模型费率；历史事件始终引用原价目表。"""
 

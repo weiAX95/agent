@@ -346,7 +346,8 @@ class TokenUsagePayloadTests(unittest.TestCase):
 class LifespanTests(unittest.IsolatedAsyncioTestCase):
     def build_fixture(self, *, setup_fails=False, lock_pool_open_fails=False,
                       missing_run_schema=False, missing_usage_schema=False,
-                      missing_budget_schema=False, missing_nonchat_schema=False,
+                      missing_budget_schema=False, missing_admission_schema=False,
+                      missing_nonchat_schema=False,
                       missing_plan_confirmation_schema=False,
                       missing_task_progress_schema=False,
                       missing_plan_review_schema=False,
@@ -370,6 +371,8 @@ class LifespanTests(unittest.IsolatedAsyncioTestCase):
                 if missing_usage_schema and "gateway_model_calls" in statement:
                     return False
                 if missing_budget_schema and "gateway_budget_accounts" in statement:
+                    return False
+                if missing_admission_schema and "gateway_run_admissions" in statement:
                     return False
                 if missing_nonchat_schema and "run_kind" in statement:
                     return False
@@ -432,7 +435,8 @@ class LifespanTests(unittest.IsolatedAsyncioTestCase):
             "Base": SimpleNamespace(metadata=SimpleNamespace(
                 create_all=object(),
                 sorted_tables=[SimpleNamespace(name="chat_messages"),
-                               SimpleNamespace(name="agent_runs")],
+                               SimpleNamespace(name="agent_runs"),
+                               SimpleNamespace(name="gateway_run_admissions")],
             )),
             "AsyncConnectionPool": FakePool,
             "AsyncPostgresSaver": FakeSaver,
@@ -560,6 +564,20 @@ class LifespanTests(unittest.IsolatedAsyncioTestCase):
                 pass
         self.assertNotIn("pool_create", events)
         self.assertEqual(events[-1], "engine_dispose")
+
+    async def test_only_enabled_gateway_requires_admission_migration(self):
+        manager, _app, events, *_ = self.build_fixture(
+            gateway_enabled=True, missing_admission_schema=True,
+        )
+        with self.assertRaisesRegex(RuntimeError, "20261224_gateway_run_admissions.sql"):
+            async with manager:
+                pass
+        self.assertNotIn("pool_create", events)
+        self.assertEqual(events[-1], "engine_dispose")
+
+        manager, app, *_ = self.build_fixture(missing_admission_schema=True)
+        async with manager:
+            self.assertIsNone(app.state.gateway_admission)
 
     async def test_lock_pool_open_failure_closes_both_pools(self):
         manager, app, events, *_ = self.build_fixture(lock_pool_open_fails=True)

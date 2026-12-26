@@ -183,6 +183,24 @@ class PlanDraftApiTests(unittest.IsolatedAsyncioTestCase):
         generate.assert_not_called()
         self.assertEqual((await self.runs())[0].status, "failed")
 
+    async def test_admission_rollback_preserves_rejection_and_failed_run(self):
+        class Admission:
+            async def admit(self, db, run_id, _owner_id, _timeout):
+                # 准入检查先读库再拒绝。回滚活动事务会使已加载的 Run 属性过期。
+                await db.scalar(select(AgentRun.id).where(AgentRun.id == run_id))
+                await db.rollback()
+                raise AdmissionDenied("GATEWAY_CONCURRENCY_EXCEEDED")
+
+        self.app.state.gateway_admission = Admission()
+        with patch("api.routers.plan_drafts.generate_plan_draft") as generate:
+            response = await self.request(self.valid_request)
+        generate.assert_not_called()
+        self.assertEqual(response.status_code, 429)
+        self.assertEqual(response.json()["detail"]["code"], "GATEWAY_CONCURRENCY_EXCEEDED")
+        run, = await self.runs()
+        self.assertEqual(response.headers["X-Run-ID"], str(run.id))
+        self.assertEqual(run.status, "failed")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -19,7 +19,8 @@ local window_ms = tonumber(ARGV[5])
 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - window_ms)
 redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', now)
 if redis.call('ZSCORE', KEYS[2], run_id) then
-    return {0, redis.call('ZCARD', KEYS[1]), redis.call('ZCARD', KEYS[2])}
+    -- 区分复用和新建，重复申请失败时不能释放原执行的租约。
+    return {4, redis.call('ZCARD', KEYS[1]), redis.call('ZCARD', KEYS[2])}
 end
 -- 同一 Run 的租约已释放或过期时拒绝重新申请，避免响应丢失引发第二次执行。
 if redis.call('ZSCORE', KEYS[1], run_id) then
@@ -42,6 +43,13 @@ RELEASE_SCRIPT = """
 return redis.call('ZREM', KEYS[1], ARGV[1])
 """
 
+WITHDRAW_SCRIPT = """
+-- PostgreSQL 发现跨库超限时，撤回本次临时准入。预算拒绝仍使用常规释放。
+local removed = redis.call('ZREM', KEYS[2], ARGV[1])
+if removed == 1 then redis.call('ZREM', KEYS[1], ARGV[1]) end
+return removed
+"""
+
 
 class RedisEvaluator(Protocol):
     async def eval(self, script: str, numkeys: int, *keys_and_args): ...
@@ -61,6 +69,7 @@ class AdmissionUnavailable(RuntimeError):
 class AdmissionResult:
     rpm: int
     active: int
+    reused: bool = False
 
 
 def _keys(owner_id: uuid.UUID) -> tuple[str, str]:
@@ -87,18 +96,22 @@ async def acquire(redis: RedisEvaluator, owner_id: uuid.UUID, run_id: uuid.UUID,
         status, rpm, active = (int(item) for item in result)
     except Exception as exc:
         raise AdmissionUnavailable(AdmissionUnavailable.code) from exc
-    if status:
+    if status not in (0, 4):
         codes = {1: "GATEWAY_RPM_EXCEEDED", 2: "GATEWAY_CONCURRENCY_EXCEEDED",
                  3: "GATEWAY_RUN_ALREADY_ADMITTED"}
         raise AdmissionDenied(codes.get(status, "GATEWAY_ADMISSION_UNAVAILABLE"))
-    return AdmissionResult(rpm, active)
+    return AdmissionResult(rpm, active, reused=status == 4)
 
 
-async def release(redis: RedisEvaluator, owner_id: uuid.UUID, run_id: uuid.UUID) -> bool:
-    """终态释放并发租约，RPM 记录保留到窗口结束；失败由 TTL 兜底恢复。"""
+async def release(redis: RedisEvaluator, owner_id: uuid.UUID, run_id: uuid.UUID,
+                  *, withdraw: bool = False) -> bool:
+    """仅跨库准入被拒时撤回 RPM，终态和预算拒绝都保留 RPM 到窗口结束。"""
     if not isinstance(run_id, uuid.UUID):
         raise ValueError("Run 标识必须是 UUID")
+    keys = _keys(owner_id)
     try:
-        return bool(await redis.eval(RELEASE_SCRIPT, 1, _keys(owner_id)[1], str(run_id)))
+        if withdraw:
+            return bool(await redis.eval(WITHDRAW_SCRIPT, 2, *keys, str(run_id)))
+        return bool(await redis.eval(RELEASE_SCRIPT, 1, keys[1], str(run_id)))
     except Exception as exc:
         raise AdmissionUnavailable(AdmissionUnavailable.code) from exc

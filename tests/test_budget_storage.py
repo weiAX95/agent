@@ -2,7 +2,7 @@
 
 import unittest
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 from sqlalchemy import event, select
@@ -18,7 +18,7 @@ from api.models import (
     ChatMessage, ChatSession, GatewayBudgetAccount, GatewayBudgetAdjustment,
     GatewayBudgetReservation, GatewayPriceVersion, User,
 )
-from api.redis_admission import RELEASE_SCRIPT
+from api.redis_admission import AdmissionDenied, AdmissionUnavailable, RELEASE_SCRIPT
 from api.run_admission import GatewayAdmissionPolicy, RunAdmission
 from api.run_storage import new_run, transition_run
 from api.usage_storage import record_usage_receipt, start_model_call
@@ -29,6 +29,15 @@ from tools.reconcile_gateway_budgets import parse_args, run_command
 from tools.provision_gateway_budget import (
     parse_args as provision_args, run_command as provision_command,
 )
+
+
+class EmptyRedis:
+    """每次申请都模拟空的 Redis，确保第二次裁决确实由数据库执行。"""
+
+    async def eval(self, script, _numkeys, *_args):
+        if "ZADD" in script:
+            return [0, 1, 1]
+        return 1
 
 
 class BudgetStorageTests(unittest.IsolatedAsyncioTestCase):
@@ -298,6 +307,36 @@ class BudgetStorageTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(BudgetNotConfigured):
                 await admission.admit(db, run_id, self.owner, 60)
             self.assertEqual(redis.releases, 1)
+
+    async def test_empty_redis_cannot_reset_concurrency_or_sliding_window(self):
+        await self.add_account()
+        first, second, third = [await self.add_run() for _ in range(3)]
+        gate = RunAdmission(EmptyRedis(), GatewayAdmissionPolicy(2, 1, "USD", Decimal("3")))
+        async with self.sessions() as db:
+            await transition_run(db, first, RunStatus.CREATED, RunStatus.RUNNING)
+            await db.commit()
+            await gate.admit(db, first, self.owner, 60)
+            with self.assertRaisesRegex(AdmissionDenied, "GATEWAY_CONCURRENCY_EXCEEDED"):
+                await gate.admit(db, second, self.owner, 60)
+            await transition_run(db, first, RunStatus.RUNNING, RunStatus.SUCCEEDED)
+            await db.commit()
+            # 即使结算进程中断，已持久化的终态也不再占用数据库并发名额。
+            await gate.admit(db, second, self.owner, 60)
+            with self.assertRaisesRegex(AdmissionDenied, "GATEWAY_RPM_EXCEEDED"):
+                await gate.admit(db, third, self.owner, 60)
+
+    async def test_budget_rejection_keeps_rpm_without_concurrency_across_cutover(self):
+        gate = RunAdmission(EmptyRedis(), GatewayAdmissionPolicy(2, 1, "USD", Decimal("3")))
+        first, second, third = [await self.add_run() for _ in range(3)]
+        async with self.sessions() as db:
+            with self.assertRaises(BudgetNotConfigured):
+                await gate.admit(db, first, self.owner, 60)
+            await self.add_account(limit="2")
+            with self.assertRaises(BudgetExceeded):
+                await gate.admit(db, second, self.owner, 60)
+            with self.assertRaisesRegex(AdmissionDenied, "GATEWAY_RPM_EXCEEDED"):
+                await gate.admit(db, third, self.owner, 60)
+            self.assertIsNone(await db.scalar(select(GatewayBudgetReservation)))
 
     async def test_reconciliation_batch_handles_unknown_late_and_corrected_receipts(self):
         account_id = await self.add_account()
