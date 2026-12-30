@@ -38,6 +38,15 @@ class ProviderUsageTests(unittest.TestCase):
             parser.feed(events[offset:offset + 7])
         self.assertEqual(parser.finish(), TokenUsage(8, 2, 1))
 
+    def test_only_complete_stream_sentinel_confirms_early_close(self):
+        parser = ProviderUsageParser()
+        parser.feed(b'data: {"content":"[DONE]"}\r\n\r\ndata: [DO')
+        self.assertFalse(parser.completed)
+        parser.feed(b'NE]\r\n')
+        self.assertFalse(parser.completed)
+        parser.feed(b'\r\n')
+        self.assertTrue(parser.completed)
+
     def test_json_body_chunks_and_unknown(self):
         parser = ProviderUsageParser()
         body = json.dumps({"usage": {"input_tokens": 5, "output_tokens": 1,

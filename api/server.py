@@ -260,6 +260,13 @@ async def list_model_profiles(
     }, "message": "ok"}
 
 
+@app.get("/api/models/health")
+async def model_route_health(current_user: dict = Depends(get_current_user)):
+    """仅限已登录用户；这是当前进程的被动探测结果，不主动消耗模型额度。"""
+    from src.agent.model_gateway import route_health
+    return {"code": 0, "data": {"scope": "worker", "items": route_health()}, "message": "ok"}
+
+
 bearer = HTTPBearer(auto_error=False)
 
 

@@ -4,7 +4,7 @@ import asyncio
 import uuid
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 import httpx
 
@@ -13,17 +13,25 @@ from src.agent.plan_draft_control import check_plan_draft_active
 from src.agent.run_policy import RunLimitError
 from src.agent.usage_pricing import TokenUsage
 
+if TYPE_CHECKING:
+    from src.agent.model_routing import RunRoute
+
 
 @dataclass(frozen=True)
 class MeteredRun:
     run_id: uuid.UUID
     owner_id: uuid.UUID
     trace_id: str | None = None
+    routing: "RunRoute | None" = None
 
 
 active_metered_run: ContextVar[MeteredRun | None] = ContextVar(
     "active_metered_run", default=None,
 )
+
+
+class UpstreamConnectTimeout(httpx.ConnectTimeout):
+    """只有实际 HTTP 连接阶段超时、且已成功登记终态才可以产生此信号。"""
 
 
 class AttemptSink(Protocol):
@@ -72,6 +80,9 @@ class _SyncStream(httpx.SyncByteStream):
             for chunk in self.source:
                 self.parser.feed(chunk)
                 yield chunk
+        except GeneratorExit:
+            self._finish("succeeded" if self.success and self.parser.completed else "cancelled")
+            raise
         except BaseException as exc:
             self._finish(_error_status(exc))
             raise
@@ -82,7 +93,7 @@ class _SyncStream(httpx.SyncByteStream):
         try:
             self.source.close()
         finally:
-            self._finish("cancelled")
+            self._finish("succeeded" if self.success and self.parser.completed else "cancelled")
 
 
 class _AsyncStream(httpx.AsyncByteStream):
@@ -105,6 +116,9 @@ class _AsyncStream(httpx.AsyncByteStream):
             async for chunk in self.source:
                 self.parser.feed(chunk)
                 yield chunk
+        except GeneratorExit:
+            await self._finish("succeeded" if self.success and self.parser.completed else "cancelled")
+            raise
         except BaseException as exc:
             await self._finish(_error_status(exc))
             raise
@@ -115,7 +129,7 @@ class _AsyncStream(httpx.AsyncByteStream):
         try:
             await self.source.aclose()
         finally:
-            await self._finish("cancelled")
+            await self._finish("succeeded" if self.success and self.parser.completed else "cancelled")
 
 
 class MeteredClient(httpx.Client):
@@ -132,10 +146,17 @@ class MeteredClient(httpx.Client):
         call_id = self.sink.start(run, self.provider, self.model)
         try:
             check_plan_draft_active()
-            response = super().send(request, **kwargs)
+            if run.routing is not None:
+                run.routing.check_active()
+            try:
+                response = super().send(request, **kwargs)
+            except httpx.ConnectTimeout as exc:
+                # SDK 会把账本异常也包装成网络错误，仅标记这一层真实连接超时。
+                raise UpstreamConnectTimeout("上游连接超时", request=request) from exc
         except BaseException as exc:
             self.sink.finish(call_id, _error_status(exc))
             raise
+        response.extensions["gateway_call_id"] = call_id
         if response.is_closed:
             status = "succeeded" if response.status_code < 400 else "failed"
             self.sink.finish(call_id, status)
@@ -163,10 +184,17 @@ class AsyncMeteredClient(httpx.AsyncClient):
         call_id = await self.sink.astart(run, self.provider, self.model)
         try:
             check_plan_draft_active()
-            response = await super().send(request, **kwargs)
+            if run.routing is not None:
+                run.routing.check_active()
+            try:
+                response = await super().send(request, **kwargs)
+            except httpx.ConnectTimeout as exc:
+                # SDK 会把账本异常也包装成网络错误，仅标记这一层真实连接超时。
+                raise UpstreamConnectTimeout("上游连接超时", request=request) from exc
         except BaseException as exc:
             await self.sink.afinish(call_id, _error_status(exc))
             raise
+        response.extensions["gateway_call_id"] = call_id
         if response.is_closed:
             status = "succeeded" if response.status_code < 400 else "failed"
             await self.sink.afinish(call_id, status)

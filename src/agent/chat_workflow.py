@@ -452,7 +452,7 @@ def build_chat_workflow(services: ChatServices):
             try:
                 return operation(state)
             except Exception:
-                logger.exception("Chat memory stage failed: %s", name)
+                logger.error("Chat memory stage failed: %s", name)
                 return {"memory_error": name}
 
         async def arun(state: ChatState) -> dict:

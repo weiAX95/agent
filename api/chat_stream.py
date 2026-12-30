@@ -15,6 +15,7 @@ from starlette.responses import StreamingResponse
 from api.chat_storage import ChatTurn
 from api.gateway_errors import GATEWAY_ERROR_MESSAGES
 from src.agent.model_gateway import MODEL_ERROR_MESSAGES, classify_model_error
+from src.agent.model_routing import RunRoute
 from src.agent.llm import active_model_profile
 from src.agent.physical_transport import MeteredRun, active_metered_run
 from src.agent.run_policy import RunLimitError
@@ -72,11 +73,14 @@ def persisted_chat_response(turn, agent, chat_stream, usage_payload,
         started_at = last_saved
         first_token_at = None
         controller = None
+        routing = None
 
         async def on_token(token):
             nonlocal partial, last_saved, first_token_at
             if controller is not None:
                 controller.check_active()
+            if routing is not None:
+                routing.seal()
             if first_token_at is None:
                 first_token_at = time.monotonic()
             partial += token
@@ -142,7 +146,7 @@ def persisted_chat_response(turn, agent, chat_stream, usage_payload,
             )
 
         async def produce():
-            nonlocal controller
+            nonlocal controller, routing
             profile_token = active_model_profile.set(model_profile)
             metering_token = None
             deadline_scope = None
@@ -172,8 +176,9 @@ def persisted_chat_response(turn, agent, chat_stream, usage_payload,
                         )
                         admitted = True
                     # 所有同步 Memory 与异步 Agent 请求继承同一 Run 身份。
+                    routing = RunRoute(model_profile, controller.check_active) if model_profile else None
                     metering_token = active_metered_run.set(MeteredRun(
-                        turn.run_id, turn.owner_id, trace_id,
+                        turn.run_id, turn.owner_id, trace_id, routing,
                     ))
 
                     async def on_step():
@@ -193,6 +198,8 @@ def persisted_chat_response(turn, agent, chat_stream, usage_payload,
                     status, answer = result[:2]
                     memory_status = result[2] if len(result) > 2 else "unknown"
                 except asyncio.CancelledError:
+                    if routing is not None:
+                        routing.revoke()
                     # A model that propagates cancellation has not confirmed checkpoint cleanup.
                     with anyio.CancelScope(shield=True):
                         await record_failure("CHECKPOINT_RECOVERY_REQUIRED", partial, True)
@@ -203,6 +210,8 @@ def persisted_chat_response(turn, agent, chat_stream, usage_payload,
                     }))
                     return
                 except Exception as exc:
+                    if routing is not None:
+                        routing.revoke()
                     if isinstance(exc, RunLimitError):
                         code = exc.code
                     elif isinstance(exc, GraphRecursionError):
@@ -221,13 +230,16 @@ def persisted_chat_response(turn, agent, chat_stream, usage_payload,
                         code, message = failure or (
                             "GENERATION_FAILED", "生成回复失败，请使用新的 request_id 重试。"
                         )
-                    logger.exception("Chat generation failed; request_id=%s code=%s", turn.request_id, code)
+                    # SDK 异常正文可能含上游响应或用户输入，只记录稳定分类。
+                    logger.error("Chat generation failed; request_id=%s code=%s", turn.request_id, code)
                     await record_failure(code, partial)
                     await finalize_admission()
                     await queue.put(("usage", usage_payload(usage)))
                     await queue.put(("error", {"code": code, "message": message}))
                     return
 
+                if routing is not None:
+                    routing.revoke()
                 if status not in {"done", "stopped"}:
                     raise ValueError("Unexpected chat terminal status")
                 # Cancellation converted to 'stopped' by the agent must still be persisted.
@@ -293,6 +305,8 @@ def persisted_chat_response(turn, agent, chat_stream, usage_payload,
         finally:
             # Also runs when the client disconnects, before the DB and execution lock close.
             if not producer.done():
+                if routing is not None:
+                    routing.revoke()
                 producer.cancel()
             with anyio.CancelScope(shield=True):
                 try:
