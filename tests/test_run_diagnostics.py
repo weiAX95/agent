@@ -16,7 +16,7 @@ from api.db import get_db
 from api.models import (
     ChatMessage, ChatRunEvent, ChatSession, GatewayBudgetAccount,
     GatewayBudgetAdjustment, GatewayBudgetReservation, GatewayModelCall,
-    GatewayPriceVersion, GatewayUsageEvent, User,
+    GatewayPriceVersion, GatewayUsageEvent, ToolAuditEvent, User,
 )
 from api.routers.run_diagnostics import recent_router, router
 from api.run_storage import new_plan_draft_run, new_run
@@ -257,6 +257,23 @@ class RunDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(other.json(), missing.json())
         self.app.dependency_overrides.pop(get_current_user)
         self.assertEqual((await self.get_metrics()).status_code, 401)
+
+    async def test_tool_events_are_scoped_and_contain_only_audit_metadata(self):
+        call_id = uuid.uuid4()
+        async with self.sessions.begin() as db:
+            for owner in (self.owner, self.other):
+                db.add(ToolAuditEvent(
+                    run_id=self.run_id, owner_id=owner, phase="end", scope="research",
+                    call_id=call_id if owner == self.owner else uuid.uuid4(),
+                    tool_name="fetch_webpage", outcome="denied", elapsed_ms=7, output_bytes=0,
+                ))
+        response = await self.get_diagnostics()
+        item, = response.json()["data"]["tool_events"]
+        self.assertEqual(item["call_id"], str(call_id))
+        self.assertEqual(item["outcome"], "denied")
+        self.assertEqual(set(item), {"call_id", "tool_name", "scope", "phase", "outcome",
+                                     "elapsed_ms", "output_bytes", "created_at"})
+        self.assertNotIn("private prompt", response.text)
 
     async def test_owner_sees_each_attempt_and_unknown_cost(self):
         response = await self.get_diagnostics()

@@ -33,6 +33,7 @@ from api.chat_stream import ChatRequest, persisted_chat_response
 from api.config import settings
 from api.gateway import ChatBodyLimitMiddleware
 from api.base import Base
+from api import tool_approvals
 from api.db import check_db_connection, engine, get_db
 from api.routers import auth, feedback, knowledge, paths, plan_confirmations, plan_drafts, plan_reviews, run_diagnostics, sessions, tasks, topics
 from api.run_admission import GatewayAdmissionPolicy, RunAdmission
@@ -42,6 +43,8 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    from src.agent.tool_policy import load_permissions
+    load_permissions()  # 未知工具和错误的用户白名单必须在启动时被发现。
 
     # 启动时强制校验 JWT 配置，拒绝空值启动
     if not settings.jwt_verifying_key:
@@ -82,6 +85,7 @@ async def lifespan(app: FastAPI):
                             "gateway_call_reconciliations",
                             "gateway_budget_accounts", "gateway_budget_reservations",
                             "gateway_budget_adjustments", "gateway_run_admissions",
+                            "tool_approvals", "tool_audit_events",
                             "plan_draft_confirmations",
                             "task_progress_entries",
                             "plan_review_confirmations",
@@ -165,6 +169,15 @@ async def lifespan(app: FastAPI):
                 "AND conname = 'uq_plan_review_confirmations_owner_request')"
             )):
                 raise RuntimeError("请先执行 migrations/20261206_plan_review_confirmations.sql")
+            if not await conn.scalar(text(
+                "SELECT EXISTS (SELECT 1 FROM pg_trigger WHERE "
+                "tgrelid = to_regclass('public.tool_audit_events') "
+                "AND tgname = 'tool_audit_append_only' AND tgenabled IN ('O','A')) "
+                "AND EXISTS (SELECT 1 FROM pg_trigger WHERE "
+                "tgrelid = to_regclass('public.tool_approvals') "
+                "AND tgname = 'tool_decision_once' AND tgenabled IN ('O','A'))"
+            )):
+                raise RuntimeError("请先执行 migrations/20261226_gateway_tool_safety.sql")
             await conn.execute(text(
                 "ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS "
                 "model_profile VARCHAR(32) NOT NULL DEFAULT 'default'"
@@ -239,6 +252,7 @@ app.add_middleware(ChatBodyLimitMiddleware)
 app.include_router(paths.router)
 app.include_router(topics.router)
 app.include_router(tasks.router)
+app.include_router(tool_approvals.router)
 app.include_router(auth.router)
 app.include_router(feedback.router)
 app.include_router(knowledge.router)

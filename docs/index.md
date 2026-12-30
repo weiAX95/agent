@@ -6,6 +6,7 @@
 
 | 主题 | 从这里读起 |
 | --- | --- |
+| 工具与 MCP | [用户授权、审批、沙箱、审计与部署](ai_gateway_m6_progress.md) |
 | 产品版本与下一步 | [产品路线](../tasks/plan.md)、[执行清单](../tasks/todo.md) |
 | 目标到计划草稿 | [T3 接口与状态](plan_draft_current.md)、[实施步骤](../tasks/plan_draft_t3.md) |
 | 计划草稿结构修正 | [一次修正与取消边界](plan_schema_repair.md)、[第三轮验收](plan_schema_repair_results_20261210.md) |

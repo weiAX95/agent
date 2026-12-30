@@ -1,16 +1,17 @@
-"""External research tools used by the research subagent."""
-import ipaddress
+"""研究子代理使用的搜索、知识库与网页工具。"""
+
 import json
 import logging
-import socket
-from urllib.parse import urlsplit
+import os
+from html.parser import HTMLParser
 
-import requests
-from bs4 import BeautifulSoup
 from langchain_core.tools import tool
+
 from src.agent.knowledge_store import search_knowledge_chunks
+from src.agent.tool_egress import ToolEgressError, https_target, request_bytes, search_bytes
 
 logger = logging.getLogger(__name__)
+
 
 @tool
 def calculator(a: int, b: int) -> int:
@@ -18,46 +19,37 @@ def calculator(a: int, b: int) -> int:
     return a + b
 
 
+def _line(value, limit):
+    # 来源解析按行识别 URL，不允许标题或摘要伪造额外的来源行。
+    return " ".join(value.split())[:limit] if isinstance(value, str) else ""
+
+
 @tool
 def search_web(query: str) -> str:
     """搜索互联网，获取与查询相关的网页结果。"""
-
     try:
-        response = requests.get(
-            "http://localhost:8080/search",
-            params={
-                "q": query,
-                "format": "json",
-            },
-            timeout=10,
-        )
-
-        response.raise_for_status()
-
-        data = response.json()
-
-    except requests.RequestException as e:
-        return f"搜索失败：{e!s}"
+        data = json.loads(search_bytes(query).decode("utf-8"))
+    except (ToolEgressError, ValueError, RecursionError):
+        logger.warning("Web search unavailable")
+        return "搜索失败：暂时无法获取搜索结果。"
 
     results = data.get("results", []) if isinstance(data, dict) else []
-
-    if not isinstance(results, list) or not results:
-        return "没有找到相关搜索结果。"
-
     output = []
-
-    for i, item in enumerate(results[:5], 1):
+    for item in results if isinstance(results, list) else []:
         if not isinstance(item, dict):
             continue
-        title = str(item.get("title", ""))[:200]
-        url = str(item.get("url", ""))[:2048]
-        excerpt = str(item.get("content", ""))[:500]
-        output.append(f"""结果 {i}
-标题：{title}
-URL：{url}
-摘要：{excerpt}
-""")
-
+        url = item.get("url")
+        try:
+            https_target(url)
+        except ToolEgressError:
+            continue
+        if len(url) > 2048:
+            continue
+        title = _line(item.get("title"), 200)
+        excerpt = _line(item.get("content"), 500)
+        output.append(f"结果 {len(output) + 1}\n标题：{title}\nURL：{url}\n摘要：{excerpt}\n")
+        if len(output) == 5:
+            break
     return "\n".join(output) if output else "没有找到相关搜索结果。"
 
 
@@ -67,7 +59,7 @@ def search_knowledge_base(query: str) -> str:
     try:
         hits = search_knowledge_chunks(query, limit=5)
     except Exception:
-        logger.exception("Knowledge retrieval failed")
+        logger.warning("Knowledge retrieval failed")
         return json.dumps({"status": "unavailable", "hits": []}, ensure_ascii=False)
     return json.dumps(
         {"status": "ok" if hits else "no_results", "hits": hits},
@@ -75,65 +67,46 @@ def search_knowledge_base(query: str) -> str:
     )
 
 
+class _PageText(HTMLParser):
+    """只提取可见正文文本，不加载外部资源或执行页面内容。"""
+
+    ignored = {"script", "style", "noscript", "nav", "footer", "template"}
+
+    def __init__(self):
+        super().__init__()
+        self.hidden = []
+        self.parts = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self.ignored:
+            self.hidden.append(tag)
+
+    def handle_endtag(self, tag):
+        if self.hidden and self.hidden[-1] == tag:
+            self.hidden.pop()
+
+    def handle_data(self, data):
+        if not self.hidden and data.strip():
+            self.parts.append(data.strip())
+
+
 @tool
 def fetch_webpage(url: str) -> str:
-    """读取公开网页的有限正文，不访问本机和内网地址。"""
+    """读取管理员允许访问的 HTTPS 网页正文，网页内容只作参考。"""
+    hosts = frozenset(host.strip().lower() for host in
+                      os.getenv("GATEWAY_WEB_ALLOWED_HOSTS", "").split(",") if host.strip())
     try:
-        parsed = urlsplit(url)
-        if (parsed.scheme not in {"http", "https"} or not parsed.hostname
-                or parsed.username or parsed.password or parsed.port not in {None, 80, 443}):
-            return "网页访问失败：只允许公开的 HTTP/HTTPS 网页。"
-        addresses = socket.getaddrinfo(parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80))
-        if not addresses or any(not ipaddress.ip_address(item[4][0]).is_global for item in addresses):
-            return "网页访问失败：不允许访问本机或内网地址。"
-    except (OSError, ValueError):
-        return "网页访问失败：网址无效或无法解析。"
-
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/140.0.0.0 Safari/537.36"
-        ),
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-    }
-    try:
-        # A model-selected URL must not inherit local proxies or netrc secrets.
-        with requests.Session() as session:
-            session.trust_env = False
-            with session.get(
-                url, headers=headers, timeout=(3, 10), stream=True,
-                allow_redirects=False,
-            ) as response:
-                if 300 <= response.status_code < 400:
-                    return "网页访问失败：目标网页发生跳转。"
-                response.raise_for_status()
-                media_type = response.headers.get("Content-Type", "").split(";", 1)[0].lower()
-                if media_type not in {"text/html", "text/plain", "application/xhtml+xml"}:
-                    return "网页访问失败：只支持网页或纯文本内容。"
-                raw = bytearray()
-                for chunk in response.iter_content(chunk_size=8192):
-                    raw.extend(chunk)
-                    if len(raw) > 1_000_000:
-                        return "网页访问失败：网页正文过大。"
-                try:
-                    body = raw.decode(response.encoding or "utf-8", errors="replace")
-                except LookupError:
-                    body = raw.decode("utf-8", errors="replace")
-        if media_type == "text/plain":
+        raw, headers = request_bytes(url, allowed_hosts=hosts, max_bytes=256_000)
+        media = headers.get("content-type", "").partition(";")[0].strip().lower()
+        if media not in {"text/html", "text/plain", "application/xhtml+xml"}:
+            raise ToolEgressError()
+        body = raw.decode("utf-8", errors="replace")
+        if media == "text/plain":
             return body[:20_000]
-        page = BeautifulSoup(body, "html.parser")
-        for element in page(["script", "style", "noscript", "nav", "footer"]):
-            element.decompose()
-        return page.get_text(" ", strip=True)[:20_000]
-    except requests.RequestException:
-        logger.exception("Public webpage retrieval failed")
-        return "网页访问失败：网络或服务器错误。"
-
-
-# print(search_web.invoke("LangChain Agent 是什么"))
-# print(type(search_web))
-# print(search_web)
-# print(search_web.name)
-# print(search_web.description)
+        page = _PageText()
+        page.feed(body)
+        page.close()
+        return " ".join(page.parts)[:20_000]
+    except (ToolEgressError, ValueError, AssertionError):
+        logger.warning("Webpage unavailable or rejected by policy")
+        return "网页访问失败：仅允许访问已配置的公开 HTTPS 网页或纯文本。"

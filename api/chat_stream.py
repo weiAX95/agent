@@ -13,6 +13,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.responses import StreamingResponse
 
 from api.chat_storage import ChatTurn
+from api.tool_audit import append_tool_event
+from src.agent.tool_guard import ToolSession, active_tools
+from src.agent.tool_policy import permissions_for
 from api.gateway_errors import GATEWAY_ERROR_MESSAGES
 from src.agent.model_gateway import MODEL_ERROR_MESSAGES, classify_model_error
 from src.agent.llm import active_model_profile
@@ -182,13 +185,22 @@ def persisted_chat_response(turn, agent, chat_stream, usage_payload,
                         await turn.record_step(step)
 
                     deadline_scope = asyncio.timeout(controller.limits.timeout_seconds)
-                    async with deadline_scope:
-                        result = await chat_stream(
-                            message=turn.user_content, user_id=str(turn.owner_id),
-                            session_id=str(turn.session_id), agent=agent,
-                            on_token=on_token, callbacks=[usage], on_activity=on_activity,
-                            run_controller=controller, on_step=on_step,
-                        )
+                    # 只从已鉴权、已持久化的 Run 颁发权限，工具参数和历史消息不能更改归属。
+                    tools = ToolSession(controller, turn.session_id, permissions_for(turn.owner_id),
+                                        append_tool_event)
+                    tools_token = active_tools.set(tools)
+                    try:
+                        async with deadline_scope:
+                            result = await chat_stream(
+                                message=turn.user_content, user_id=str(turn.owner_id),
+                                session_id=str(turn.session_id), agent=agent,
+                                on_token=on_token, callbacks=[usage], on_activity=on_activity,
+                                run_controller=controller, on_step=on_step,
+                            )
+                            if tools.audit_failed:
+                                raise RuntimeError("工具审计失败")
+                    finally:
+                        active_tools.reset(tools_token)
                     controller.check_active()
                     status, answer = result[:2]
                     memory_status = result[2] if len(result) > 2 else "unknown"

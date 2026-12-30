@@ -54,7 +54,7 @@ The API requires JWT settings at startup; keep real secrets out of Git.
 
 Choose one vector backend. For a server, set `MILVUS_URI=http://localhost:19530`. For single-process local use, set only `MILVUS_LITE_PATH=./output/agent.db` and create its parent directory. PyMilvus parses `MILVUS_URI` as a server address at import time. Lite 3.2.1 stores its data in the entire local directory.
 
-For a first installation, create a dedicated empty database from `template0` with permission to create tables in `public`. Replace `agent` below with the database name in `DATABASE_URL`. The first command checks the target. The second creates four base tables and applies 13 migrations in one transaction.
+For a first installation, create a dedicated empty database from `template0` with permission to create tables in `public`. Replace `agent` below with the database name in `DATABASE_URL`. The first command checks the target. The second creates four base tables and applies 15 migrations in one transaction.
 
 ```bash
 mkdir -p output
@@ -101,6 +101,10 @@ curl -N -X POST http://127.0.0.1:8000/api/chat \
 ```
 
 **Current API contract:** create a session before calling `/api/chat`, and supply `request_id`. The separate React frontend supports this contract, conversation history, and execution summaries. Isolated browser checks for plan confirmation, task progress, and review are documented in [T4](docs/plan_confirmation_t4.md), [T5](docs/daily_progress_t5.md), and [T6](docs/plan_review_t6.md). Frontend source is in a separate project; this repository keeps delivery patches in [patches](patches/). Sustained user experience remains unverified.
+
+## Tool access and MCP
+
+Existing databases must apply pending migrations through [the tool safety migration](migrations/20261226_gateway_tool_safety.sql) before starting the API. The chat UI requires explicit confirmation to record task progress. Web page retrieval requires a configured HTTPS host allowlist. See [M6 configuration, deployment and rollback](docs/ai_gateway_m6_progress.md) for the policy and the built-in MCP server.
 
 ## Engineering details
 

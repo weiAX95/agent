@@ -2,6 +2,8 @@
 
 本页只描述主聊天产品的入口和模型调用层。`tools/codex_deepseek/` 是独立的 Codex 适配器，不进入 `/api/chat` 链路。
 
+工具授权、出站访问、审批和 MCP 沙箱见 [M6 工具治理](ai_gateway_m6_progress.md)。
+
 ## 请求链路
 
 客户端从 `GET /api/models` 读取可选档位，发送 `POST /api/chat`（可带 `model_profile`）→ 请求体上限 256 KiB → JWT 与会话所有权校验 → 同会话执行锁和 `request_id` 幂等 → 所选档位的 Agent → 对应 OpenAI 兼容上游 → SSE 和数据库终态。所有档位共用同一会话 checkpoint；研究子 Agent 与记忆决策使用本轮所选模型。
