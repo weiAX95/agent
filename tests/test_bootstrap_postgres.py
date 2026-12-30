@@ -86,7 +86,7 @@ class BootstrapPostgresTests(unittest.TestCase):
     def test_fresh_schema_enforces_ledger_and_rejects_reinitialization(self):
         bootstrap.initialize(self.conn, DB_NAME, apply=True)
         schema = inspect(self.conn)
-        self.assertEqual(len(schema.get_table_names(schema="public")), 20)
+        self.assertEqual(len(schema.get_table_names(schema="public")), 22)
         self.assertEqual(schema.get_pk_constraint("gateway_run_admissions")["constrained_columns"],
                          ["run_id"])
         self.assertEqual({tuple(i["column_names"]) for i in schema.get_indexes("gateway_run_admissions")},
@@ -103,6 +103,7 @@ class BootstrapPostgresTests(unittest.TestCase):
             "SELECT tgname FROM pg_trigger WHERE NOT tgisinternal AND tgenabled = 'O'"
         ))
         self.assertEqual(set(triggers), {
+            "tool_audit_append_only", "tool_decision_once",
             "gateway_price_append_only", "gateway_usage_append_only", "gateway_call_reconciliation_append_only",
         })
         with self.assertRaisesRegex(ValueError, "非空"):

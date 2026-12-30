@@ -58,7 +58,7 @@ JWT_ACCESS_TOKEN_EXPIRE_MINUTES=15
 
 向量存储二选一。连接独立服务时设置 `MILVUS_URI=http://localhost:19530`。本地单进程试用时只设 `MILVUS_LITE_PATH=./output/agent.db`，先创建父目录。PyMilvus 会在导入时把 `MILVUS_URI` 当成服务器地址，不能用它配置本地路径。Lite 3.2.1 在这里使用整个目录保存数据。
 
-首次安装请先用 PostgreSQL 管理工具从 `template0` 创建项目专用空库，确保应用角色能在 `public` 建表。以下示例中的库名 `agent` 必须和 `DATABASE_URL` 以及实际连接的库一致。第一条 Python 命令只检查，第二条在一个事务内建 4 张基础表并执行 13 份迁移。
+首次安装请先用 PostgreSQL 管理工具从 `template0` 创建项目专用空库，确保应用角色能在 `public` 建表。以下示例中的库名 `agent` 必须和 `DATABASE_URL` 以及实际连接的库一致。第一条 Python 命令只检查，第二条在一个事务内建 4 张基础表并执行 15 份迁移。
 
 ```bash
 mkdir -p output
@@ -103,6 +103,10 @@ curl -N -X POST http://127.0.0.1:8000/api/chat \
   -H "Authorization: Bearer ${ACCESS_TOKEN}" \
   -d "{\"session_id\":\"${SESSION_ID}\",\"request_id\":\"${REQUEST_ID}\",\"message\":\"你好\"}"
 ```
+
+## 工具与 MCP
+
+升级前按顺序执行 [准入迁移](migrations/20261224_gateway_run_admissions.sql) 和 [工具治理迁移](migrations/20261226_gateway_tool_safety.sql)。已有准入表的环境只需执行未应用的迁移。工具审计和提案保护触发器缺失时 API 拒绝启动。网页正文抓取默认关闭，需通过服务端设置允许的 HTTPS 域名。聊天中提议记录任务进度后，须在当前会话核对并确认。工具授权、MCP 系统依赖、前端更新及回滚见 [M6 操作说明](docs/ai_gateway_m6_progress.md)。
 
 ## 工程细节
 

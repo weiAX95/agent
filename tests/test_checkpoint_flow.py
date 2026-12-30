@@ -347,7 +347,7 @@ class LifespanTests(unittest.IsolatedAsyncioTestCase):
     def build_fixture(self, *, setup_fails=False, lock_pool_open_fails=False,
                       missing_run_schema=False, missing_usage_schema=False,
                       missing_budget_schema=False, missing_admission_schema=False,
-                      missing_nonchat_schema=False,
+                      missing_nonchat_schema=False, missing_tool_schema=False,
                       missing_plan_confirmation_schema=False,
                       missing_task_progress_schema=False,
                       missing_plan_review_schema=False,
@@ -368,6 +368,8 @@ class LifespanTests(unittest.IsolatedAsyncioTestCase):
 
             async def scalar(self, statement):
                 events.append(("check_run_schema", statement))
+                if missing_tool_schema and "tool_audit_events" in str(statement):
+                    return False
                 if missing_usage_schema and "gateway_model_calls" in statement:
                     return False
                 if missing_budget_schema and "gateway_budget_accounts" in statement:
@@ -550,6 +552,14 @@ class LifespanTests(unittest.IsolatedAsyncioTestCase):
     async def test_missing_usage_migration_prevents_startup(self):
         manager, app, events, *_ = self.build_fixture(missing_usage_schema=True)
         with self.assertRaisesRegex(RuntimeError, "M3 gateway_usage"):
+            async with manager:
+                pass
+        self.assertNotIn("pool_create", events)
+        self.assertEqual(events[-1], "engine_dispose")
+
+    async def test_tool_security_migration_required_before_serving(self):
+        manager, _app, events, *_ = self.build_fixture(missing_tool_schema=True)
+        with self.assertRaisesRegex(RuntimeError, "20261226_gateway_tool_safety.sql"):
             async with manager:
                 pass
         self.assertNotIn("pool_create", events)

@@ -12,7 +12,7 @@ from api.db import get_db
 from api.models import (
     AgentRun, ChatMessage, ChatRunEvent, ChatSession, GatewayBudgetAccount,
     GatewayBudgetAdjustment, GatewayBudgetReservation, GatewayModelCall,
-    GatewayUsageEvent,
+    GatewayUsageEvent, ToolAuditEvent,
 )
 from api.routers.sessions import owner_id
 from api.usage_storage import summarize_run_usage
@@ -116,6 +116,9 @@ async def request_diagnostics(
         raise HTTPException(404, "请求不存在")
 
     message = await db.get(ChatMessage, run.assistant_message_id)
+    tools = (await db.scalars(select(ToolAuditEvent).where(
+        ToolAuditEvent.owner_id == owner, ToolAuditEvent.run_id == run.id,
+    ).order_by(ToolAuditEvent.created_at, ToolAuditEvent.id))).all()
     steps = (await db.scalars(select(ChatRunEvent).where(
         ChatRunEvent.message_id == run.assistant_message_id,
     ).order_by(ChatRunEvent.sequence))).all()
@@ -196,6 +199,11 @@ async def request_diagnostics(
         })
 
     return {"code": 0, "data": {
+        "tool_events": [{
+            "call_id": str(event.call_id), "tool_name": event.tool_name, "scope": event.scope,
+            "phase": event.phase, "outcome": event.outcome, "elapsed_ms": event.elapsed_ms,
+            "output_bytes": event.output_bytes, "created_at": _iso(event.created_at),
+        } for event in tools],
         "run": {
             "run_id": str(run.id), "session_id": str(run.session_id),
             "request_id": str(run.request_id), "status": run.status,

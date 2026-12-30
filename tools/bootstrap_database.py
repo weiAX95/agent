@@ -32,6 +32,7 @@ MIGRATIONS = (
     "20261205_task_progress_entries.sql",
     "20261206_plan_review_confirmations.sql",
     "20261224_gateway_run_admissions.sql",
+    "20261226_gateway_tool_safety.sql",
 )
 
 
