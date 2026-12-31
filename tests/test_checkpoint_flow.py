@@ -282,7 +282,7 @@ class ApiThreadpoolTests(unittest.IsolatedAsyncioTestCase):
                         row = await reader.get(ChatMessage, turn.assistant_id)
                         self.assertEqual(row.status, "completed")
             body = "".join(frames)
-            self.assertIn('event: token\ndata: {"content": "一段"}', body)
+            self.assertIn(f'event: token\nid: {turn.assistant_id}:1\ndata: {{"content": "一段"}}', body)
             self.assertIn('event: usage', body)
             done = next(frame for frame in frames if frame.startswith("event: done"))
             payload = json.loads(done.split("data: ", 1)[1])
@@ -347,7 +347,7 @@ class LifespanTests(unittest.IsolatedAsyncioTestCase):
     def build_fixture(self, *, setup_fails=False, lock_pool_open_fails=False,
                       missing_run_schema=False, missing_usage_schema=False,
                       missing_budget_schema=False, missing_admission_schema=False,
-                      missing_nonchat_schema=False, missing_tool_schema=False,
+                      missing_nonchat_schema=False, missing_tool_schema=False, missing_stream_schema=False,
                       missing_plan_confirmation_schema=False,
                       missing_task_progress_schema=False,
                       missing_plan_review_schema=False,
@@ -368,6 +368,8 @@ class LifespanTests(unittest.IsolatedAsyncioTestCase):
 
             async def scalar(self, statement):
                 events.append(("check_run_schema", statement))
+                if missing_stream_schema and "chat_stream_events" in str(statement):
+                    return False
                 if missing_tool_schema and "tool_audit_events" in str(statement):
                     return False
                 if missing_usage_schema and "gateway_model_calls" in statement:
@@ -560,6 +562,14 @@ class LifespanTests(unittest.IsolatedAsyncioTestCase):
     async def test_tool_security_migration_required_before_serving(self):
         manager, _app, events, *_ = self.build_fixture(missing_tool_schema=True)
         with self.assertRaisesRegex(RuntimeError, "20261226_gateway_tool_safety.sql"):
+            async with manager:
+                pass
+        self.assertNotIn("pool_create", events)
+        self.assertEqual(events[-1], "engine_dispose")
+
+    async def test_stream_migration_required_before_serving(self):
+        manager, _app, events, *_ = self.build_fixture(missing_stream_schema=True)
+        with self.assertRaisesRegex(RuntimeError, "20261231_gateway_stream_events.sql"):
             async with manager:
                 pass
         self.assertNotIn("pool_create", events)

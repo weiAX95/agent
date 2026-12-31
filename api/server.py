@@ -28,7 +28,7 @@ from src.agent.main import build_agent, chat_stream, close_agent_resources
 from src.agent.model_gateway import available_profiles, default_profile_name
 
 from api.auth import get_current_user
-from api.chat_storage import begin_turn, owned_session, session_execution_lock
+from api.chat_storage import begin_turn, session_execution_lock
 from api.chat_stream import ChatRequest, persisted_chat_response
 from api.config import settings
 from api.gateway import ChatBodyLimitMiddleware
@@ -44,6 +44,11 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     from src.agent.tool_policy import load_permissions
+    from src.agent.chat_guardrails import validate_guardrails
+    from src.agent.exact_cache import cache_settings
+
+    validate_guardrails()
+    cache_settings()
     load_permissions()  # 未知工具和错误的用户白名单必须在启动时被发现。
 
     # 启动时强制校验 JWT 配置，拒绝空值启动
@@ -85,7 +90,7 @@ async def lifespan(app: FastAPI):
                             "gateway_call_reconciliations",
                             "gateway_budget_accounts", "gateway_budget_reservations",
                             "gateway_budget_adjustments", "gateway_run_admissions",
-                            "tool_approvals", "tool_audit_events",
+                            "tool_approvals", "tool_audit_events", "chat_stream_events",
                             "plan_draft_confirmations",
                             "task_progress_entries",
                             "plan_review_confirmations",
@@ -178,10 +183,15 @@ async def lifespan(app: FastAPI):
                 "AND tgname = 'tool_decision_once' AND tgenabled IN ('O','A'))"
             )):
                 raise RuntimeError("请先执行 migrations/20261226_gateway_tool_safety.sql")
-            await conn.execute(text(
-                "ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS "
-                "model_profile VARCHAR(32) NOT NULL DEFAULT 'default'"
-            ))
+            if not await conn.scalar(text(
+                "SELECT EXISTS (SELECT 1 FROM pg_constraint WHERE "
+                "conrelid = to_regclass('public.chat_stream_events') "
+                "AND conname = 'ck_chat_stream_event_kind') "
+                "AND EXISTS (SELECT 1 FROM information_schema.columns WHERE "
+                "table_schema = 'public' AND table_name = 'chat_messages' "
+                "AND column_name = 'model_profile' AND is_nullable = 'NO')"
+            )):
+                raise RuntimeError("请先执行 migrations/20261231_gateway_stream_events.sql")
             if "default" not in {item["id"] for item in profiles}:
                 await conn.execute(
                     text("UPDATE chat_messages SET model_profile = :profile "
@@ -305,13 +315,23 @@ async def get_chat_turn(
     except ValueError as exc:
         raise HTTPException(401, "用户标识无效") from exc
     # Reject unauthorized requests before consuming a lock-pool connection.
-    await owned_session(db, owner, request.session_id)
+    from api.stream_journal import authorize_chat, check_chat_input, resume_response, stream_scope
+    await authorize_chat(db, owner, request.session_id)
+    check_chat_input(request)
+    cursors = http_request.headers.getlist("last-event-id")
+    if cursors:
+        # 续传严格只读。游标错误不能退回到创建新 Run 的路径。
+        if len(cursors) != 1:
+            raise HTTPException(400, "只能指定一个续传游标")
+        yield await resume_response(db, owner, request, profile, cursors[0])
+        return
     await db.rollback()
     async with session_execution_lock(
         http_request.app.state.chat_lock_pool, owner, request.session_id
     ):
         turn = await begin_turn(
-            db, owner, request.session_id, request.request_id, request.message, profile
+            db, owner, request.session_id, request.request_id, request.message, profile,
+            stream_scope=stream_scope(owner, profile),
         )
         turn.model_profile = profile
         try:
@@ -336,6 +356,9 @@ async def chat_api(
     turn=Depends(get_chat_turn, scope="request"),
 ):
     # Request-scoped dependency retains the execution lock until SSE closes.
+    from starlette.responses import Response
+    if isinstance(turn, Response):
+        return turn
     return persisted_chat_response(
         turn, getattr(http_request.app.state, "agents", {}).get(
             turn.model_profile, http_request.app.state.agent

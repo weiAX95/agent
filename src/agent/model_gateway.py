@@ -158,7 +158,9 @@ def route_health() -> list[dict]:
 def build_model(config: ModelGatewayConfig, *, _as_backup: bool = False):
     """Retry only an individual upstream model call, never an entire agent run."""
     from api.usage_attempt_sink import DatabaseAttemptSink
+    from src.agent.exact_cache import cache_settings, cached_chat_model
 
+    policy = cache_settings()
     sink = DatabaseAttemptSink()
     # HTTP 传输每发送一次都会触发登记；SDK 内部重试也会得到新的 call_id。
     sync_client = MeteredClient(sink, "openai", config.model)
@@ -169,10 +171,14 @@ def build_model(config: ModelGatewayConfig, *, _as_backup: bool = False):
         api_key=config.api_key,
         timeout=config.timeout_seconds,
         max_retries=config.max_retries,
+        # 不接受进程全局的 LangChain 缓存，否则会绕开身份和权限隔离。
+        cache=False,
         http_client=sync_client,
         http_async_client=async_client,
     )
     if not config.routed:
+        if policy:
+            return cached_chat_model(config.profile, params)
         return init_chat_model(model_provider="openai", **params)
 
     from langchain_openai import ChatOpenAI

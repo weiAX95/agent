@@ -85,8 +85,20 @@ class BootstrapPostgresTests(unittest.TestCase):
 
     def test_fresh_schema_enforces_ledger_and_rejects_reinitialization(self):
         bootstrap.initialize(self.conn, DB_NAME, apply=True)
+        profiles = {c["name"]: c for c in inspect(self.conn).get_columns("chat_messages")}
+        self.assertFalse(profiles["model_profile"]["nullable"])
+        self.assertIn("default", profiles["model_profile"]["default"])
+        # 部署任务重试同一份升级脚本时，事件表和过期索引必须保持可用。
+        self.conn.exec_driver_sql((bootstrap.ROOT / "migrations" /
+                                   "20261231_gateway_stream_events.sql").read_text(encoding="utf-8"))
         schema = inspect(self.conn)
-        self.assertEqual(len(schema.get_table_names(schema="public")), 22)
+        self.assertEqual(len(schema.get_table_names(schema="public")), 23)
+        self.assertIn("ix_chat_stream_events_expiry",
+                      {i["name"] for i in schema.get_indexes("chat_stream_events")})
+        self.assertEqual(schema.get_pk_constraint("chat_stream_events")["constrained_columns"],
+                         ["message_id", "sequence"])
+        self.assertIn("ck_chat_stream_event_kind",
+                      {c["name"] for c in schema.get_check_constraints("chat_stream_events")})
         self.assertEqual(schema.get_pk_constraint("gateway_run_admissions")["constrained_columns"],
                          ["run_id"])
         self.assertEqual({tuple(i["column_names"]) for i in schema.get_indexes("gateway_run_admissions")},

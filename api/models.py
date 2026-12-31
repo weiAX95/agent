@@ -96,6 +96,25 @@ class ChatMessage(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class ChatStreamEvent(Base):
+    """按助手消息归档传输顺序，与业务步骤的 sequence 分离。"""
+
+    __tablename__ = "chat_stream_events"
+    __table_args__ = (
+        CheckConstraint("(sequence = 0 AND kind = 'scope') OR "
+                        "(sequence > 0 AND kind IN ('token', 'agent_step', 'usage'))",
+                        name="ck_chat_stream_event_kind"),
+        Index("ix_chat_stream_events_expiry", "created_at", "message_id",
+              postgresql_where=text("sequence = 0")),
+    )
+    message_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("chat_messages.id", ondelete="CASCADE"), primary_key=True)
+    sequence: Mapped[int] = mapped_column(Integer, primary_key=True)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    payload: Mapped[dict] = mapped_column(JSON().with_variant(JSONB, "postgresql"), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class ChatRunEvent(Base):
     __tablename__ = "chat_run_events"
     __table_args__ = (

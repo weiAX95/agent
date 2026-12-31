@@ -11,7 +11,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from src.agent.checkpoint import checkpoint_lock_id, make_thread_id
 
-from api.models import AgentRun, ChatLog, ChatMessage, ChatRunEvent, ChatSession
+from api.models import AgentRun, ChatLog, ChatMessage, ChatRunEvent, ChatSession, ChatStreamEvent
 from api.run_storage import mark_run_recovery_required, new_run, record_run_step, transition_run
 from src.agent.run_policy import RunController, RunLimitError, RunLimits, RunStatus
 
@@ -88,6 +88,7 @@ class ChatTurn:
     owner_id: uuid.UUID = field(init=False)
     request_id: uuid.UUID = field(init=False)
     event_sequence: int = 0
+    stream_ready: bool = False
 
     def __post_init__(self):
         # Retain identifiers even when SQLAlchemy expires ORM objects after rollback.
@@ -270,7 +271,7 @@ class ChatTurn:
         await self.db.commit()
 
 
-async def begin_turn(db, owner, session_id, request_id, message, model_profile="default"):
+async def begin_turn(db, owner, session_id, request_id, message, model_profile="default", *, stream_scope=None):
     """Reserve a pair or replay a terminal result. Must run under execution lock."""
     session = await owned_session(db, owner, session_id)
     if session.checkpoint_thread_id != make_thread_id(str(owner), str(session_id)):
@@ -354,5 +355,9 @@ async def begin_turn(db, owner, session_id, request_id, message, model_profile="
     db.add_all([user, assistant])
     await db.flush()
     db.add(run)
+    if stream_scope is not None:
+        # 在响应头发出前与消息一起提交 0 号游标，首帧丢失也能读取同一执行。
+        db.add(ChatStreamEvent(message_id=assistant.id, sequence=0, kind="scope",
+                               payload={"version": stream_scope}))
     await db.commit()
-    return ChatTurn(db, session, assistant, message, run_id=run.id)
+    return ChatTurn(db, session, assistant, message, run_id=run.id, stream_ready=stream_scope is not None)

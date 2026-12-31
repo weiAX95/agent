@@ -213,6 +213,7 @@ def build_chat_workflow(services: ChatServices):
         payload["messages"] = [HumanMessage(id=message_id, content=state["message"])]
         config = state["agent_config"]
         partial = ""
+        approved_partial = ""
         final_message = None
         released = False
         research_evidence = []
@@ -292,7 +293,8 @@ def build_chat_workflow(services: ChatServices):
                         if token:
                             partial += token
                             if not buffer_answer:
-                                await state["on_token"](token)
+                                approved = await state["on_token"](token)
+                                approved_partial += approved if isinstance(approved, str) else token
                 elif part["type"] == "updates":
                     tool_update = "tools" in part["data"]
                     if tool_update and reserved_tool_step:
@@ -393,10 +395,14 @@ def build_chat_workflow(services: ChatServices):
                     await state['agent'].aupdate_state(config, {'messages':[AIMessage(id=final_message.id, content=checked)]})
                 partial = checked
                 released = True
-                await state['on_token'](partial)
+                approved = await state['on_token'](partial)
+                approved_partial = approved if isinstance(approved, str) else partial
+            # 模型最终消息可能与增量不同，在进入记忆维护前复核。违规使用既有检查点清理路径。
+            from src.agent.chat_guardrails import check_output
+            check_output(partial)
         except asyncio.CancelledError:
-            if buffer_answer and not released:
-                partial = ''
+            # 取消时模型可能已经生成更多内容，禁止把尚在检查的尾部写回上下文。
+            partial = approved_partial if not buffer_answer or released else ""
             await asyncio.shield(
                 services.restore_stopped_turn(
                     state["agent"], config, message_id, state["message"], partial

@@ -55,7 +55,7 @@ GATEWAY_WEB_ALLOWED_HOSTS=docs.example.org,guide.example.org
 
 ## 部署与回滚
 
-1. 新库按 [README](../README.md) 的初始化命令执行 15 份迁移。已有库先备份，核对已应用的迁移。若基线早于本分支，先按顺序补齐 [M4 准入迁移](../migrations/20261224_gateway_run_admissions.sql)，遵守其中的旧进程隔离和停写窗口。
+1. 新库按 [README](../README.md) 的初始化命令执行当前完整迁移清单。已有库先备份，核对已应用的迁移。若基线早于本分支，先按顺序补齐 [M4 准入迁移](../migrations/20261224_gateway_run_admissions.sql)，遵守其中的旧进程隔离和停写窗口。
 2. 在正确的 PostgreSQL 数据库上用单一事务应用 [M6 迁移](../migrations/20261226_gateway_tool_safety.sql)。例如使用已安全配置连接的 `psql -X --set ON_ERROR_STOP=on --single-transaction -f migrations/20261226_gateway_tool_safety.sql`。两张新表和两个触发器缺失会阻断新版启动。不要对已有库执行首次初始化。
 3. 先部署后端，再部署独立前端。前端以已安装 [网关面板补丁](../patches/my-app-gateway-monitor.patch)的版本为基础。从前端根目录对 [M6 补丁](../patches/my-app-tool-safety.patch) 执行 `git apply --check`，通过后再执行 `git apply`。已包含“确认任务记录”的前端无需重复应用。运行 `npm test` 和 `npm run build`，检验登录、提案、刷新和裁决。
 4. 回滚时先停止产生新提案，清点已提交的写入，处理未决提案或等待过期。撤回前端补丁后切回上一版 API。保留新增表和审计记录。回滚代码不会撤销已确认的进展。

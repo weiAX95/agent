@@ -2,12 +2,13 @@
 
 本页只描述主聊天产品的入口和模型调用层。`tools/codex_deepseek/` 是独立的 Codex 适配器，不进入 `/api/chat` 链路。
 
-工具授权、出站访问、审批和 MCP 沙箱见 [M6 工具治理](ai_gateway_m6_progress.md)。
+工具授权、出站访问、审批和 MCP 沙箱见 [M6 工具治理](ai_gateway_m6_progress.md)。聊天输入输出保护、事件续传、精确缓存和数据保留见 [M7 聊天保护与续传](ai_gateway_m7_progress.md)。
 
 ## 请求链路
 
-客户端从 `GET /api/models` 读取可选档位，发送 `POST /api/chat`（可带 `model_profile`）→ 请求体上限 256 KiB → JWT 与会话所有权校验 → 同会话执行锁和 `request_id` 幂等 → 所选档位的 Agent → 对应 OpenAI 兼容上游 → SSE 和数据库终态。所有档位共用同一会话 checkpoint；研究子 Agent 与记忆决策使用本轮所选模型。
+客户端从 `GET /api/models` 读取可选档位，发送 `POST /api/chat`（可带 `model_profile`）→ 请求体上限 256 KiB → JWT、会话所有权、账号状态与输入检查 → 同会话执行锁和 `request_id` 幂等 → 所选档位的 Agent → 对应 OpenAI 兼容上游 → SSE 和数据库终态。所有档位共用同一会话 checkpoint；研究子 Agent 与记忆决策使用本轮所选模型。
 
+- 带 `Last-Event-ID` 的请求在授权和输入检查后走只读路径。只补发已经提交的事件，不获取生成锁，不重新执行模型或工具。
 - `api/gateway.py` 在解析 JSON 前限制请求体；超过上限返回 HTTP 413。每个聊天响应带 `X-Trace-ID`，包括解析前拒绝的请求，便于定位入口错误。
 - `src/agent/model_gateway.py` 校验模型名、服务地址、密钥、超时和重试配置。密钥不写入日志。所有主 Agent、research 子 Agent 和记忆决策共用 `get_llm()` 构造的模型。
 - 默认模型调用超时 60 秒、SDK 重试 0 次；可配置超时 5–300 秒、重试 0–2 次。重试只作用于单次上游模型请求，不重新执行整个 Agent 或写入工具。流式请求建议保持 0，避免上游重试语义不清时重复片段。

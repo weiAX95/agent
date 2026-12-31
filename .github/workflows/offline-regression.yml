@@ -42,6 +42,9 @@ jobs:
           python -m unittest discover -s tests -p 'test_chat_storage.py' -v
           python -m unittest discover -s tests -p 'test_chat_persistence.py' -v
           python -m unittest discover -s tests -p 'test_chat_api.py' -v
+          python -m unittest discover -s tests -p 'test_chat_guardrails.py' -v
+          python -m unittest discover -s tests -p 'test_exact_cache.py' -v
+          python -m unittest discover -s tests -p 'test_stream_journal.py' -v
           python -m unittest discover -s tests -p 'test_plan_drafts.py' -v
           python -m unittest discover -s tests -p 'test_plan_draft_generation.py' -v
           python -m unittest discover -s tests -p 'test_plan_draft_execution.py' -v

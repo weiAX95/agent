@@ -20,6 +20,8 @@ def get_llm(profile: str | None = None):
 
 
 def _clear_models():
+    from src.agent.exact_cache import clear_exact_cache
+    clear_exact_cache()
     _cached_llm.cache_clear()
     reset_breakers()
 
