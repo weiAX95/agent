@@ -96,6 +96,25 @@ class ChatMessage(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class ChatStreamEvent(Base):
+    """按助手消息归档传输顺序，与业务步骤的 sequence 分离。"""
+
+    __tablename__ = "chat_stream_events"
+    __table_args__ = (
+        CheckConstraint("(sequence = 0 AND kind = 'scope') OR "
+                        "(sequence > 0 AND kind IN ('token', 'agent_step', 'usage'))",
+                        name="ck_chat_stream_event_kind"),
+        Index("ix_chat_stream_events_expiry", "created_at", "message_id",
+              postgresql_where=text("sequence = 0")),
+    )
+    message_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("chat_messages.id", ondelete="CASCADE"), primary_key=True)
+    sequence: Mapped[int] = mapped_column(Integer, primary_key=True)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    payload: Mapped[dict] = mapped_column(JSON().with_variant(JSONB, "postgresql"), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class ChatRunEvent(Base):
     __tablename__ = "chat_run_events"
     __table_args__ = (
@@ -553,3 +572,57 @@ class PlanReviewConfirmation(Base):
 
 # Register additive knowledge tables with the application's shared metadata.
 from api.knowledge_models import KnowledgeAuditEvent, KnowledgeChunkRecord, KnowledgeIndexJob
+
+
+class ToolApproval(Base):
+    """等待用户裁决的独立提案，绝不在运行中的聊天锁里等人。"""
+
+    __tablename__ = "tool_approvals"
+    __table_args__ = (
+        UniqueConstraint("run_id", "task_id", name="uq_tool_approval_run_task"),
+        CheckConstraint("kind IN ('progress','result')", name="ck_tool_approval_kind"),
+        CheckConstraint("length(trim(summary)) BETWEEN 1 AND 2000", name="ck_tool_approval_summary"),
+        CheckConstraint("expires_at > created_at", name="ck_tool_approval_expiry"),
+        CheckConstraint(
+            "(status = 'waiting_approval' AND decided_at IS NULL) OR "
+            "(status IN ('approved','rejected','expired') AND decided_at IS NOT NULL)",
+            name="ck_tool_approval_decision",
+        ),
+        Index("ix_tool_approval_owner_state", "owner_id", "status", "expires_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=gen_uuid)
+    owner_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"))
+    run_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("agent_runs.id", ondelete="RESTRICT"))
+    task_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("tasks.id", ondelete="CASCADE"))
+    kind: Mapped[str] = mapped_column(String(16))
+    summary: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(24), server_default="waiting_approval")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ToolAuditEvent(Base):
+    """每次尝试使用服务端生成的调用 ID 串联起止事件，不保存输入、输出或异常原文。"""
+
+    __tablename__ = "tool_audit_events"
+    __table_args__ = (
+        UniqueConstraint("call_id", "phase", name="uq_tool_audit_call_phase"),
+        CheckConstraint("phase IN ('start','end')", name="ck_tool_audit_phase"),
+        CheckConstraint("scope IN ('chat','research','knowledge')", name="ck_tool_audit_scope"),
+        CheckConstraint("elapsed_ms >= 0 AND output_bytes >= 0", name="ck_tool_audit_size"),
+        Index("ix_tool_audit_run", "run_id", "created_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=gen_uuid)
+    owner_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"))
+    run_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("agent_runs.id", ondelete="RESTRICT"))
+    call_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    phase: Mapped[str] = mapped_column(String(8))
+    scope: Mapped[str] = mapped_column(String(16))
+    tool_name: Mapped[str] = mapped_column(String(48))
+    outcome: Mapped[str] = mapped_column(String(32))
+    elapsed_ms: Mapped[int] = mapped_column(Integer)
+    output_bytes: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

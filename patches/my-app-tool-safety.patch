@@ -1,0 +1,444 @@
+diff --git a/src/App.tsx b/src/App.tsx
+index e9ea6b8..26bcca6 100644
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -35,6 +35,7 @@ import {
+ import Markdown from "./components/Markdown";
+ import ExecutionTimeline from "./components/ExecutionTimeline";
+ import KnowledgePanel from "./components/KnowledgePanel";
++import ToolApprovals from "./components/ToolApprovals";
+ import GatewayButton from "./components/GatewayButton";
+ import ResearchSources, { collectResearchSources } from "./components/ResearchSources";
+ import CopyButton from "./components/CopyButton";
+@@ -431,6 +432,9 @@ function App() {
+               </motion.div>
+             )}
+           </AnimatePresence>
++          {!loading && !chat.restoring && !chat.restoreFailed && sessionId && auth.user && accessToken &&
++            <ToolApprovals key={auth.user.id + "/" + sessionId} sessionId={sessionId}
++              accessToken={accessToken} onUnauthorized={doLogout} />}
+         </div>
+       </main>
+
+diff --git a/src/components/GatewayMonitor.tsx b/src/components/GatewayMonitor.tsx
+index 43d54ae..48f288f 100644
+--- a/src/components/GatewayMonitor.tsx
++++ b/src/components/GatewayMonitor.tsx
+@@ -1,10 +1,10 @@
+ import { useLayoutEffect, useRef, useState } from 'react';
+ import {
+   Activity, ArrowLeft, ChevronRight, CircleAlert, Clock3, Gauge, Inbox,
+-  Layers3, Pause, Play, RefreshCw, Wallet, X,
++  Layers3, Pause, Play, RefreshCw, ShieldCheck, Wallet, X,
+ } from 'lucide-react';
+ import useGatewayMonitor from '../hooks/useGatewayMonitor';
+-import type { GatewayDiagnostics, GatewayRun } from '../lib/api';
++import type { GatewayDiagnostics, GatewayRun, ToolAuditEvent } from '../lib/api';
+ import { amount, category, costLabel, duration, filters, matching, type Filter, type tokenSnapshot } from '../lib/gateway';
+ import './GatewayMonitor.css';
+
+@@ -70,6 +70,44 @@ function Calls({ calls }: Pick<GatewayDiagnostics, 'calls'>) {
+   </section>;
+ }
+
++const scopes = { chat: '主会话', research: '检索助手', knowledge: '知识库' };
++const outcomes = new Map(Object.entries({
++  started: '已开始', success: '成功', denied: '已拦截', invalid_args: '参数无效', timeout: '超时',
++  failed: '失败', cancelled: '已取消', truncated: '结果已截断', waiting_approval: '已提交审批', limit: '超过限制',
++}));
++
++function ToolAudit({ events }: { events: ToolAuditEvent[] }) {
++  const calls = new Map<string, Partial<Record<'start' | 'end', ToolAuditEvent>>>();
++  for (const event of events) {
++    const pair = calls.get(event.call_id) ?? {};
++    pair[event.phase] = event;
++    calls.set(event.call_id, pair);
++  }
++  return <section>
++    <h3><ShieldCheck aria-hidden />工具审计 <span>{calls.size} 次调用</span></h3>
++    {!calls.size && <p>暂无工具调用记录。</p>}
++    {Array.from(calls, ([id, { start, end }]) => {
++      const event = end ?? start!;
++      return <details key={id} className="gw-call">
++        <summary>
++          <ChevronRight aria-hidden />
++          <span><b>{event.tool_name}</b><small>{scopes[event.scope]}</small></span>
++          <span>{end ? count(end.elapsed_ms) + ' ms' : '—'}</span>
++          <span data-tone={!end || event.outcome === 'waiting_approval' ? 'active' :
++            event.outcome === 'success' ? 'succeeded' : event.outcome === 'cancelled' ? 'cancelled' : 'issue'}>
++            {outcomes.get(event.outcome) ?? '未知'}
++          </span>
++        </summary>
++        <div className="gw-data">
++          <p>工具调用 ID　<code>{id}</code></p>
++          {start && <p>开始　{stamp(start.created_at)}</p>}
++          {end ? <p>结束　{stamp(end.created_at)} · 输出 {count(end.output_bytes)} 字节</p> : <p>尚无结束事件。</p>}
++        </div>
++      </details>;
++    })}
++  </section>;
++}
++
+ function Budget({ budget }: Pick<GatewayDiagnostics, 'budget'>) {
+   return <section>
+     <h3><Wallet aria-hidden />预算
+@@ -108,6 +146,7 @@ function RequestDetail({ diagnostics, tokens }: { diagnostics: GatewayDiagnostic
+     </div>
+     {!tokens && <p>两次读取间记录发生了变化，刷新后再核对用量。</p>}
+     <Calls calls={diagnostics.calls} />
++    {diagnostics.tool_events && <ToolAudit events={diagnostics.tool_events} />}
+     <Budget budget={diagnostics.budget} />
+     <section>
+       <h3><Activity aria-hidden />执行事件 <span>步数 {run.steps} / {run.max_steps}</span></h3>
+diff --git a/src/components/ToolApprovals.tsx b/src/components/ToolApprovals.tsx
+new file mode 100644
+index 0000000..f5a430e
+--- /dev/null
++++ b/src/components/ToolApprovals.tsx
+@@ -0,0 +1,135 @@
++import { useEffect, useRef, useState } from 'react';
++import { ShieldCheck } from 'lucide-react';
++import {
++  ChatApiError, decideToolApproval, getToolApprovals, isUnauthorizedError,
++  type ToolApproval, type ToolDecision,
++} from '../lib/api';
++
++type Props = { sessionId: string; accessToken: string; onUnauthorized: () => void };
++
++const time = new Intl.DateTimeFormat('zh-CN', {
++  month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
++});
++
++function decisionError(error: unknown) {
++  if (error instanceof ChatApiError) {
++    if (error.status === 410) return '这条提案已过期。';
++    if (error.status === 404 || error.status === 409) return '提案状态已变化，请重新读取。';
++  }
++  return '提交结果待核对，请刷新待确认列表并检查任务记录。';
++}
++
++// 只在当前会话闲置时挂载。重新进入会话或流式回复结束后，向服务端查询可裁决的提案。
++export default function ToolApprovals({ sessionId, accessToken, onUnauthorized }: Props) {
++  const [items, setItems] = useState<ToolApproval[]>([]);
++  const [notice, setNotice] = useState('');
++  const [error, setError] = useState('');
++  const [revision, setRevision] = useState(0);
++  const [busy, setBusy] = useState(false);
++  const [now, setNow] = useState(Date.now);
++  const pending = useRef<AbortController | null>(null);
++  const panel = useRef<HTMLElement>(null);
++
++  useEffect(() => {
++    const controller = new AbortController();
++    const { signal } = controller;
++    const timeout = window.setTimeout(() => controller.abort(), 12000);
++    let disposed = false;
++    void getToolApprovals(accessToken, sessionId, signal).then(rows => {
++      if (!disposed) {
++        setItems(rows);
++        setNow(Date.now());
++      }
++    }).catch(cause => {
++      if (disposed) return;
++      if (isUnauthorizedError(cause)) onUnauthorized();
++      else setError('暂时无法读取待确认的任务记录。');
++    }).finally(() => window.clearTimeout(timeout));
++    return () => {
++      disposed = true;
++      controller.abort();
++      window.clearTimeout(timeout);
++      pending.current?.abort();
++      pending.current = null;
++    };
++  }, [sessionId, accessToken, onUnauthorized, revision]);
++
++  const first = items[0]?.id;
++  useEffect(() => {
++    if (first) panel.current?.scrollIntoView({ block: 'nearest' });
++  }, [first]);
++
++  useEffect(() => {
++    const upcoming = items.map(item => Date.parse(item.expires_at)).filter(expiry => expiry > now);
++    if (!upcoming.length) return;
++    const timer = window.setTimeout(() => setNow(Date.now()), Math.min(...upcoming) - Date.now() + 1);
++    return () => window.clearTimeout(timer);
++  }, [items, now]);
++
++  function refresh() {
++    setItems([]);
++    setError('');
++    setNotice('');
++    setRevision(n => n + 1);
++  }
++
++  const handleDecision = async (item: ToolApproval, decision: ToolDecision, clickedAt: number) => {
++    if (pending.current || error) return;
++    if (Date.parse(item.expires_at) <= clickedAt) { setNow(clickedAt); return; }
++    const request = new AbortController();
++    pending.current = request;
++    const timeout = window.setTimeout(() => request.abort(), 12000);
++    setBusy(true);
++    setNotice('');
++    try {
++      await decideToolApproval(accessToken, item, decision, request.signal);
++      if (pending.current !== request) return;
++      setItems(rows => rows.filter(row => row.id !== item.id));
++      setNotice(decision === 'approve' ? '已写入任务记录。' : '已拒绝，未写入任务记录。');
++    } catch (cause) {
++      if (pending.current !== request) return;
++      if (isUnauthorizedError(cause)) onUnauthorized();
++      else setError(decisionError(cause));
++    } finally {
++      window.clearTimeout(timeout);
++      if (pending.current === request) {
++        pending.current = null;
++        setBusy(false);
++      }
++    }
++  };
++
++  if (!items.length && !notice && !error) return null;
++  return <section ref={panel} aria-label="任务记录审批" aria-busy={busy}
++    className="mt-5 rounded-2xl border border-teal-300/25 bg-teal-950/30 px-4 py-3 text-sm text-slate-200">
++    {items.length > 0 && <>
++      <h3 className="flex items-center gap-2 font-semibold text-teal-100">
++        <ShieldCheck className="h-4 w-4" aria-hidden />确认任务记录
++      </h3>
++      <p className="mt-1 text-xs text-slate-300">以下内容由助手拟定。请核对任务和正文，只有确认后才会保存。</p>
++    </>}
++    {items.map(item => {
++      const expired = Date.parse(item.expires_at) <= now;
++      const disabled = expired || busy || !!error;
++      return <article key={item.id} className="mt-3 border-t border-white/10 pt-3">
++        <h4 className="font-medium text-white [overflow-wrap:anywhere]">
++          {item.kind === 'result' ? '成果' : '进展'} · <bdi>{item.task_title}</bdi>
++        </h4>
++        <p className="my-2 whitespace-pre-wrap rounded-lg bg-black/25 p-3 leading-relaxed [overflow-wrap:anywhere] [unicode-bidi:plaintext]">{item.summary}</p>
++        <div className="flex flex-wrap items-center gap-2">
++          <time dateTime={item.expires_at} className="mr-auto text-xs text-slate-300">
++            {expired ? '已过期' : time.format(new Date(item.expires_at)) + ' 前有效'}
++          </time>
++          <button type="button" disabled={disabled} onClick={() => void handleDecision(item, 'reject', Date.now())}
++            className="rounded-lg border border-white/20 px-3 py-2 hover:bg-white/10 disabled:opacity-40">拒绝</button>
++          <button type="button" disabled={disabled} onClick={() => void handleDecision(item, 'approve', Date.now())}
++            className="rounded-lg bg-teal-200 px-3 py-2 font-medium text-teal-950 hover:bg-teal-100 disabled:opacity-40">确认写入</button>
++        </div>
++      </article>;
++    })}
++    {notice && <p role="status" className="text-teal-100">{notice}</p>}
++    {error && <p role="alert" className="text-amber-200">{error}
++      <button type="button" className="ml-2 underline" onClick={refresh}>刷新列表</button>
++    </p>}
++  </section>;
++}
+diff --git a/src/lib/api.ts b/src/lib/api.ts
+index 6347e72..321f1af 100644
+--- a/src/lib/api.ts
++++ b/src/lib/api.ts
+@@ -798,7 +798,13 @@ type GatewayBudget = {
+   currency: string; budget_date: string; account: { limit: string; spent: string; reserved: string };
+   adjustments: { previous_cost: string; confirmed_cost: string; delta: string; created_at: string }[];
+ };
++export type ToolAuditEvent = {
++  call_id: string; scope: 'chat' | 'research' | 'knowledge'; tool_name: string;
++  phase: 'start' | 'end'; outcome: string; elapsed_ms: number; output_bytes: number; created_at: string;
++};
++
+ export type GatewayDiagnostics = {
++  tool_events?: ToolAuditEvent[];
+   run: GatewayRun & { steps: number; max_steps: number; deadline_at: string;
+     message_status: string | null; error_code: string | null; model_profile: string | null };
+   steps: { sequence: number; stage: string; status: string; summary: string; created_at: string }[];
+@@ -830,6 +836,13 @@ const isCurrency = (v: unknown) => isText(v) && /^[A-Z]{3}$/.test(v);
+ const isAmount = (v: unknown) => isText(v) && /^\d+(?:\.\d+)?(?:E[+-]?\d+)?$/.test(v);
+ const isRunStatus = (v: unknown) => gatewayStatuses.some(status => status === v);
+
++function isToolAuditEvent(v: unknown): v is ToolAuditEvent {
++  return isRecord(v) && isUuid(v.call_id) && isText(v.tool_name) && v.tool_name.length <= 48 &&
++    (v.scope === 'chat' || v.scope === 'research' || v.scope === 'knowledge') &&
++    (v.phase === 'start' || v.phase === 'end') && isText(v.outcome) && isCount(v.elapsed_ms) &&
++    isCount(v.output_bytes) && isTimestamp(v.created_at);
++}
++
+ function isGatewayRun(v: unknown): v is GatewayRun & Record<string, unknown> {
+   return isRecord(v) && isUuid(v.run_id) && isUuid(v.session_id) && isUuid(v.request_id) &&
+     isRunStatus(v.status) && typeof v.recovery_required === 'boolean' &&
+@@ -886,6 +899,9 @@ export async function getRunDiagnostics(accessToken: string, run: GatewayRun, si
+       ![current.message_status, current.error_code, current.model_profile].every(s => s === null || isText(s)) ||
+       !Array.isArray(steps) || !steps.every(s => isRecord(s) && isCount(s.sequence) && isText(s.stage) &&
+         isText(s.status) && isText(s.summary) && isTimestamp(s.created_at)) ||
++      (data.tool_events !== undefined && (!Array.isArray(data.tool_events) ||
++        !data.tool_events.every(isToolAuditEvent) ||
++        new Set(data.tool_events.map(e => e.call_id + e.phase)).size !== data.tool_events.length)) ||
+       !Array.isArray(calls) || !calls.every(isGatewayCall) || !isGatewaySummary(summary) ||
+       calls.length !== summary.call_count || new Set(calls.map(c => c.call_id)).size !== calls.length ||
+       calls.filter(c => c.selected_cost_event_id !== null).length !== summary.priced_call_count ||
+@@ -911,3 +927,49 @@ export async function getRunMetrics(accessToken: string, runId: string, signal?:
+     throw new ChatApiError('网关计量格式无效。', 'protocol');
+   return data as GatewayMetrics;
+ }
++
++export type ToolApproval = {
++  id: string; task_id: string; task_title: string; summary: string;
++  kind: 'progress' | 'result'; status: 'waiting_approval'; expires_at: string;
++};
++export type ToolDecision = 'approve' | 'reject';
++
++function isToolApproval(v: unknown): v is ToolApproval {
++  return isRecord(v) && isUuid(v.id) && isUuid(v.task_id) && isText(v.task_title) && !!v.task_title.trim() &&
++    (v.kind === 'progress' || v.kind === 'result') && v.status === 'waiting_approval' &&
++    isText(v.summary) && !!v.summary.trim() && isTimestamp(v.expires_at);
++}
++
++export async function getToolApprovals(accessToken: string, sessionId: string, signal?: AbortSignal): Promise<ToolApproval[]> {
++  if (!isUuid(sessionId)) throw new ChatApiError('会话 ID 无效。', 'protocol');
++  const { items } = await gatewayData(`/api/tool-approvals?session_id=${sessionId}`, accessToken, signal);
++  if (!Array.isArray(items) || !items.every(isToolApproval) ||
++      new Set(items.map(item => item.id)).size !== items.length)
++    throw new ChatApiError('待确认记录格式无效。', 'protocol');
++  return items;
++}
++
++export async function decideToolApproval(
++  accessToken: string, item: ToolApproval, decision: ToolDecision, signal?: AbortSignal,
++) {
++  if (!isToolApproval(item) || (decision !== 'approve' && decision !== 'reject'))
++    throw new ChatApiError('确认参数无效。', 'protocol');
++  signal?.throwIfAborted();
++  try {
++    // 不回传可修改的正文、任务或用户标识，只提交对不可变提案的决定。
++    const payload = await responseJson(await apiFetch(`/api/tool-approvals/${item.id}/decision`, {
++      method: 'POST', headers: headers(accessToken), body: JSON.stringify({ decision }), signal,
++      cache: 'no-store', redirect: 'error',
++    }));
++    signal?.throwIfAborted();
++    if (!isRecord(payload) || payload.code !== 0 || !isRecord(payload.data) ||
++        payload.data.id !== item.id || payload.data.task_id !== item.task_id ||
++        payload.data.status !== (decision === 'approve' ? 'approved' : 'rejected') ||
++        typeof payload.data.replayed !== 'boolean')
++      throw new ChatApiError('确认回执与原记录不匹配。', 'protocol');
++    return payload.data.replayed;
++  } catch (error) {
++    signal?.throwIfAborted();
++    throw error;
++  }
++}
+diff --git a/tests/gateway-api.test.ts b/tests/gateway-api.test.ts
+index 8d0e439..7bca151 100644
+--- a/tests/gateway-api.test.ts
++++ b/tests/gateway-api.test.ts
+@@ -183,3 +183,19 @@ test('display unknown amounts separately from zero, preserve precision and parti
+   assert.equal(duration(now, null), '未结束');
+   assert.equal(duration(now, now), '0 ms');
+ });
++
++test('tool audit events preserve timing, failure and output size while accepting older responses', async () => {
++  const start = { call_id: id(7), scope: 'chat', tool_name: 'mcp_study_budget', phase: 'start',
++    outcome: 'started', elapsed_ms: 0, output_bytes: 0, created_at: now };
++  const end = { ...start, phase: 'end', outcome: 'timeout', elapsed_ms: 750 };
++  const events = [start, end];
++  mock({ ...detail, tool_events: events });
++  assert.deepEqual((await getRunDiagnostics('fixture', run)).tool_events, events);
++  mock(detail);
++  assert.equal((await getRunDiagnostics('fixture', run)).tool_events, undefined);
++  for (const invalid of [[end, end], [{ ...end, call_id: 'invalid' }], [{ ...end, output_bytes: -1 }],
++    [{ ...start, phase: 'retry' }], [{ ...end, elapsed_ms: 1.5 }], [{ ...start, scope: 'external' }]]) {
++    mock({ ...detail, tool_events: invalid });
++    await assert.rejects(getRunDiagnostics('fixture', run), protocol);
++  }
++});
+diff --git a/tests/tool-approvals.test.ts b/tests/tool-approvals.test.ts
+new file mode 100644
+index 0000000..77a589e
+--- /dev/null
++++ b/tests/tool-approvals.test.ts
+@@ -0,0 +1,89 @@
++import assert from 'node:assert/strict';
++import { afterEach, test } from 'node:test';
++import {
++  ChatApiError, decideToolApproval, getToolApprovals, isUnauthorizedError,
++  type ToolApproval, type ToolDecision,
++} from '../src/lib/api.ts';
++
++const original = globalThis.fetch;
++afterEach(() => { globalThis.fetch = original; });
++const session = '00000000-0000-4000-8000-000000000001';
++const item: ToolApproval = {
++  id: '00000000-0000-4000-8000-000000000002',
++  task_id: '00000000-0000-4000-8000-000000000003',
++  task_title: '学习工具调用', summary: '已读示例。', kind: 'progress',
++  status: 'waiting_approval', expires_at: '2027-01-11T01:11:34.020000+00:00',
++};
++const receipt = { id: item.id, task_id: item.task_id, status: 'approved', replayed: false };
++const protocol = (e: unknown) => e instanceof ChatApiError && e.source === 'protocol';
++const reply = (data: unknown) => Response.json({ code: 0, data });
++
++test('pending tasks are scoped to the selected chat and never cached', async () => {
++  const { signal } = new AbortController();
++  globalThis.fetch = async (url, init) => {
++    assert.equal(String(url), '/api/api/tool-approvals?session_id=' + session);
++    assert.equal(init?.method, 'GET');
++    assert.equal(init?.signal, signal);
++    assert.equal(init?.cache, 'no-store');
++    assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer fixture');
++    return reply({ items: [item] });
++  };
++  assert.deepEqual(await getToolApprovals('fixture', session, signal), [item]);
++});
++
++test('approvals refuse ambiguous, decided and malformed proposals', async () => {
++  for (const items of [[item, item], [{ ...item, status: 'approved' }], [{ ...item, kind: 'exec' }],
++    [{ ...item, task_id: '' }], [{ ...item, expires_at: 'invalid' }], [{ ...item, summary: 1 }]]) {
++    globalThis.fetch = async () => reply({ items });
++    await assert.rejects(getToolApprovals('fixture', session), protocol);
++  }
++});
++
++test('only the decision is sent, rejecting redirects and checking the receipt including replays', async () => {
++  for (const decision of ['approve', 'reject'] as const) {
++    const { signal } = new AbortController();
++    globalThis.fetch = async (url, init) => {
++      assert.equal(String(url), '/api/api/tool-approvals/' + item.id + '/decision');
++      assert.equal(init?.method, 'POST');
++      assert.equal(init?.signal, signal);
++      assert.equal(init?.redirect, 'error');
++      assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer fixture');
++      assert.deepEqual(JSON.parse(String(init?.body)), { decision });
++      return reply({ ...receipt, status: decision === 'approve' ? 'approved' : 'rejected', replayed: true });
++    };
++    assert.equal(await decideToolApproval('fixture', item, decision, signal), true);
++  }
++  for (const invalid of [{ id: item.task_id }, { task_id: item.id }, { status: 'rejected' }, { replayed: 0 }]) {
++    globalThis.fetch = async () => reply({ ...receipt, ...invalid });
++    await assert.rejects(decideToolApproval('fixture', item, 'approve'), protocol);
++  }
++});
++
++test('invalid paths or decisions and cancelled submissions do not issue a fetch', async () => {
++  let requests = 0;
++  globalThis.fetch = async () => { requests++; return reply(receipt); };
++  await assert.rejects(getToolApprovals('fixture', '../sessions'), protocol);
++  await assert.rejects(decideToolApproval('fixture', { ...item, id: '../chat' }, 'approve'), protocol);
++  await assert.rejects(decideToolApproval('fixture', item, 'run' as ToolDecision), protocol);
++  await assert.rejects(decideToolApproval('fixture', item, 'reject', AbortSignal.abort()), { name: 'AbortError' });
++  assert.equal(requests, 0);
++});
++
++test('existing 401, conflict and expiry statuses reach the decision UI', async () => {
++  for (const status of [401, 409, 410]) {
++    globalThis.fetch = async () => Response.json({ detail: 'error' }, { status });
++    await assert.rejects(decideToolApproval('fixture', item, 'reject'), error =>
++      error instanceof ChatApiError && error.status === status && isUnauthorizedError(error) === (status === 401));
++  }
++});
++
++test('late responses and 401 from the previous session become cancellations', async () => {
++  for (const status of [200, 401]) {
++    const controller = new AbortController();
++    globalThis.fetch = async () => {
++      controller.abort();
++      return status === 401 ? Response.json({}, { status }) : reply(receipt);
++    };
++    await assert.rejects(decideToolApproval('fixture', item, 'approve', controller.signal), { name: 'AbortError' });
++  }
++});

@@ -4,13 +4,15 @@ import asyncio
 import json
 import unittest
 import uuid
+from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
 from langgraph.errors import GraphRecursionError
 from langgraph.graph import START, StateGraph
 
+from src.agent.chat_guardrails import OutputGuard
 from src.agent.chat_workflow import ChatServices, build_chat_workflow
 from src.agent.run_policy import RunController, RunLimitError, RunLimits
 from src.agent.research_agent import build_research_tool
@@ -509,6 +511,33 @@ class ChatStreamWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((result["status"], result["answer"]), ("stopped", "部分"))
         self.assertEqual(len(restored), 1)
         self.assertEqual(events, ["recall"])
+
+    @patch.dict("os.environ", KNOWLEDGE_VERIFY_CLAIMS="0", GATEWAY_GUARDRAIL_MODE="stream",
+                GATEWAY_GUARDRAIL_DENY_JSON='["内部资料"]')
+    async def test_cancelled_stream_restores_only_guard_approved_text(self):
+        class CancelledAgent(FakeAgent):
+            async def astream(self, payload, **kwargs):
+                for token in ("已", "公开内", "部"):
+                    yield {
+                        "type": "messages",
+                        "data": (AIMessageChunk(content=token), {"langgraph_node": "model"}),
+                    }
+                raise asyncio.CancelledError
+
+        guard = OutputGuard()
+
+        async def on_token(token):
+            return guard.feed(token)
+
+        restore = AsyncMock()
+        services = replace(make_services([]), restore_stopped_turn=restore)
+        result = await build_chat_workflow(services).ainvoke({
+            "message": "问题", "session_id": "s1", "user_id": "alice",
+            "agent": CancelledAgent(), "on_token": on_token,
+        })
+        self.assertEqual((result["status"], result["answer"]), ("stopped", "已公开"))
+        restore.assert_awaited_once()
+        self.assertEqual(restore.await_args.args[-1], "已公开")
 
 
 if __name__ == "__main__":

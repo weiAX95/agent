@@ -1,0 +1,574 @@
+diff --git a/src/lib/api.ts b/src/lib/api.ts
+index 43e07bb..5834580 100644
+--- a/src/lib/api.ts
++++ b/src/lib/api.ts
+@@ -156,7 +156,9 @@ async function apiFetch(path: string, init: RequestInit): Promise<Response> {
+   }
+   if (!response.ok) {
+     const payload = parseJson(await response.text());
+-    throw new ChatApiError(extractErrorMessage(payload) || `请求失败 [${response.status}]`, 'http', response.status);
++    const detail = isRecord(payload) && isRecord(payload.detail) ? payload.detail : undefined;
++    throw new ChatApiError(extractErrorMessage(payload) || `请求失败 [${response.status}]`, 'http', response.status,
++      typeof detail?.code === 'string' ? detail.code : undefined);
+   }
+   return response;
+ }
+@@ -287,87 +289,161 @@ function parseUsage(payload: Record<string, unknown>): TokenUsage {
+   return payload as TokenUsage;
+ }
+
++type StreamCursor = { messageId: string; sequence: number };
++type ChatFrame = { name: string; id?: string; data: string };
++
++function parseStreamCursor(value: string): StreamCursor {
++  const [messageId, seq, ...extra] = value.split(':');
++  if (extra.length || !isUuid(messageId) || !/^(0|[1-9]\d*)$/.test(seq) || !Number.isSafeInteger(Number(seq))) {
++    throw new ChatApiError('响应流游标格式无效。', 'protocol');
++  }
++  return { messageId, sequence: Number(seq) };
++}
++
++function checkStreamActive(signal?: AbortSignal) {
++  if (signal?.aborted) throw new DOMException('已取消请求。', 'AbortError');
++}
++
++// 每次连接都重新解码，只有空行结束的完整帧才能推进游标。断线时丢弃残帧和半个 UTF-8 字符。
++async function* chatFrames(body: ReadableStream<Uint8Array>, signal?: AbortSignal): AsyncGenerator<ChatFrame> {
++  const reader = body.getReader();
++  const cancel = () => reader.cancel().catch(() => {});
++  const decoder = new TextDecoder('utf-8', { fatal: true });
++  let buffer = '';
++  let name: string | undefined;
++  let id: string | undefined;
++  let data: string[] = [];
++  signal?.addEventListener('abort', cancel, { once: true });
++  try {
++    while (true) {
++      checkStreamActive(signal);
++      let result;
++      try { result = await reader.read(); }
++      catch (error) {
++        if (isAbortError(error)) throw error;
++        throw new ChatApiError('响应流连接中断，原请求结果待确认。', 'network');
++      }
++      checkStreamActive(signal);
++      if (result.done) return;
++      try { buffer += decoder.decode(result.value, { stream: true }); }
++      catch { throw new ChatApiError('响应流编码无效。', 'protocol'); }
++      let newline;
++      while ((newline = buffer.indexOf('\n')) >= 0) {
++        checkStreamActive(signal);
++        const line = buffer.slice(0, newline).replace(/\r$/, '');
++        buffer = buffer.slice(newline + 1);
++        if (!line) {
++          if (data.length) yield { name: name ?? 'message', id, data: data.join('\n') };
++          else if (id !== undefined || name !== undefined) throw new ChatApiError('响应流事件不完整。', 'protocol');
++          name = id = undefined;
++          data = [];
++          continue;
++        }
++        if (line.startsWith(':')) continue;
++        const colon = line.indexOf(':');
++        const field = colon < 0 ? line : line.slice(0, colon);
++        const value = colon < 0 ? '' : line.slice(colon + 1).replace(/^ /, '');
++        if (field === 'event') name = value;
++        else if (field === 'data') data.push(value);
++        else if (field === 'id') {
++          if (id !== undefined) throw new ChatApiError('同一事件包含多个游标。', 'protocol');
++          id = value;
++        }
++      }
++    }
++  } finally {
++    signal?.removeEventListener('abort', cancel);
++    await cancel();
++    reader.releaseLock();
++  }
++}
++
+ export async function streamChat({ message, sessionId, requestId, accessToken, modelProfile, onToken, signal, onUsage, onAgentStep, attachments }: StreamChatOptions): Promise<ChatCompletion> {
+   const payload: Record<string, unknown> = { message, session_id: sessionId, request_id: requestId };
+   if (modelProfile) payload.model_profile = modelProfile;
+   if (attachments && attachments.length) payload.attachments = attachments;
+-  const response = await apiFetch('/api/chat', {
+-    method: 'POST', headers: { ...headers(accessToken), Accept: 'text/event-stream' },
+-    body: JSON.stringify(payload), signal,
+-  });
+-  if (!response.body) throw new ChatApiError('响应流为空，原请求结果待确认。', 'protocol');
+-  const reader = response.body.getReader();
+-  const decoder = new TextDecoder();
+-  let buffer = ''; let eventName = 'message'; let dataLines: string[] = [];
+-  let completion: ChatCompletion | undefined;
++  // 游标、正文和待结算用量仅属于当前调用，切换账号、会话或请求都不沿用。
++  const body = JSON.stringify(payload);
++  let cursor: StreamCursor | undefined;
++  let legacy = false;
+   let usage: TokenUsage | undefined;
+-  const dispatch = () => {
+-    if (dataLines.length === 0) { eventName = 'message'; return; }
+-    const payload = parseJson(dataLines.join('\n'));
+-    const name = eventName; eventName = 'message'; dataLines = [];
+-    if (!isRecord(payload)) throw new ChatApiError('SSE 数据格式无效。', 'protocol');
+-    if (name === 'token') {
+-      if (typeof payload.content !== 'string') throw new ChatApiError('token 事件格式无效。', 'protocol');
+-      onToken(payload.content);
+-    } else if (name === 'agent_step') {
+-      onAgentStep?.(parseRunEvent(payload));
+-    } else if (name === 'usage') {
+-      // Apply usage once a terminal outcome is known; reconnect replay emits no usage.
+-      usage = parseUsage(payload);
+-    } else if (name === 'done' || name === 'stopped') {
+-      for (const key of ['answer', 'session_id', 'request_id', 'message_id', 'chat_log_id']) {
+-        if (typeof payload[key] !== 'string' || (key !== 'answer' && !isUuid(payload[key]))) throw new ChatApiError('完成事件字段不完整。', 'protocol');
++  for (let attempt = 0; ; attempt++) {
++    checkStreamActive(signal);
++    const resume = cursor ? cursor.messageId + ':' + cursor.sequence : undefined;
++    try {
++      const response = await apiFetch('/api/chat', {
++        method: 'POST', body, signal,
++        headers: { ...headers(accessToken), Accept: 'text/event-stream', ...(resume && { 'Last-Event-ID': resume }) },
++      });
++      if (!response.body) throw new ChatApiError('响应流为空，原请求结果待确认。', 'protocol');
++      const start = response.headers.get('X-Chat-Stream-ID');
++      if (start !== null) {
++        try {
++          const initial = parseStreamCursor(start);
++          if (resume ? start !== resume : initial.sequence !== 0) throw new ChatApiError('续传起点不匹配。', 'protocol');
++          cursor = initial;
++        } catch (error) {
++          await response.body.cancel().catch(() => {});
++          throw error;
++        }
+       }
+-      if (payload.session_id !== sessionId || payload.request_id !== requestId || typeof payload.replayed !== 'boolean') {
+-        throw new ChatApiError('完成事件与当前请求不匹配。', 'protocol');
++      for await (const frame of chatFrames(response.body, signal)) {
++        checkStreamActive(signal);
++        if (frame.id === undefined && cursor || frame.id !== undefined && legacy) {
++          throw new ChatApiError('响应流游标不连续。', 'protocol');
++        }
++        const next = frame.id === undefined ? undefined : parseStreamCursor(frame.id);
++        if (next) {
++          if (!next.sequence || cursor && next.messageId !== cursor.messageId) {
++            throw new ChatApiError('事件与当前消息不匹配。', 'protocol');
++          }
++          const previous = cursor?.sequence ?? 0;
++          if (next.sequence <= previous) continue;
++          if (next.sequence !== previous + 1) throw new ChatApiError('响应流事件序号不连续。', 'protocol');
++        } else legacy = true;
++        const item = parseJson(frame.data);
++        if (!isRecord(item)) throw new ChatApiError('SSE 数据格式无效。', 'protocol');
++        if ((next && 'message_id' in item && item.message_id !== next.messageId) ||
++            ('request_id' in item && item.request_id !== requestId) ||
++            ('session_id' in item && item.session_id !== sessionId)) {
++          throw new ChatApiError('事件与当前请求不匹配。', 'protocol');
++        }
++        if (frame.name === 'token') {
++          if (typeof item.content !== 'string') throw new ChatApiError('token 事件格式无效。', 'protocol');
++          onToken(item.content);
++        } else if (frame.name === 'agent_step') {
++          const event = parseRunEvent(item);
++          onAgentStep?.(event);
++        } else if (frame.name === 'usage') {
++          usage = parseUsage(item);
++        } else if (frame.name === 'done' || frame.name === 'stopped') {
++          if (typeof item.answer !== 'string' || !isUuid(item.message_id) || !isUuid(item.chat_log_id) ||
++              item.session_id !== sessionId || item.request_id !== requestId || typeof item.replayed !== 'boolean') {
++            throw new ChatApiError('完成事件字段不完整。', 'protocol');
++          }
++          const memoryStatus = parseMemoryStatus(item.memory_status);
++          // 续传仍属同一次请求，跨连接保存的用量只在收到终态时结算一次。
++          if (usage && (!item.replayed || resume)) onUsage?.(usage);
++          return {
++            status: frame.name === 'done' ? 'completed' : 'stopped', answer: item.answer,
++            sessionId, requestId, messageId: item.message_id, chatLogId: item.chat_log_id,
++            replayed: item.replayed, memoryStatus,
++          };
++        } else if (frame.name === 'error') {
++          if (usage) onUsage?.(usage);
++          throw new ChatApiError(extractErrorMessage(item) || '生成回复失败。', 'sse', undefined,
++            typeof item.code === 'string' ? item.code : undefined);
++        } else if (next) {
++          throw new ChatApiError('响应流事件类型无效。', 'protocol');
++        }
++        cursor = next;
+       }
+-      completion = {
+-        status: name === 'done' ? 'completed' : 'stopped', answer: payload.answer as string,
+-        sessionId, requestId, messageId: payload.message_id as string,
+-        chatLogId: payload.chat_log_id as string, replayed: payload.replayed,
+-        memoryStatus: parseMemoryStatus(payload.memory_status),
+-      };
+-    } else if (name === 'error') {
+-      if (usage) onUsage?.(usage);
+-      throw new ChatApiError(extractErrorMessage(payload) || '生成回复失败。', 'sse', undefined,
+-        typeof payload.code === 'string' ? payload.code : undefined);
++    } catch (error) {
++      checkStreamActive(signal);
++      if (!(error instanceof ChatApiError) || error.source !== 'network' || !cursor || attempt >= 2) throw error;
++      continue;
+     }
+-  };
+-  const line = (value: string) => {
+-    if (value === '') { dispatch(); return; }
+-    if (value.startsWith(':')) return;
+-    const colon = value.indexOf(':');
+-    const field = colon < 0 ? value : value.slice(0, colon);
+-    let data = colon < 0 ? '' : value.slice(colon + 1);
+-    if (data.startsWith(' ')) data = data.slice(1);
+-    if (field === 'event') eventName = data;
+-    else if (field === 'data') dataLines.push(data);
+-  };
+-  try {
+-    while (!completion) {
+-      const result = await reader.read();
+-      if (result.done) break;
+-      buffer += decoder.decode(result.value, { stream: true });
+-      let newline = buffer.indexOf('\n');
+-      while (newline >= 0 && !completion) {
+-        line(buffer.slice(0, newline).replace(/\r$/, ''));
+-        buffer = buffer.slice(newline + 1); newline = buffer.indexOf('\n');
+-      }
+-    }
+-    if (!completion) {
+-      buffer += decoder.decode();
+-      if (buffer) line(buffer.replace(/\r$/, ''));
+-      dispatch();
+-    }
+-    if (!completion) throw new ChatApiError('连接在完成事件前结束，原请求结果待确认。', 'protocol');
+-    if (usage && !completion.replayed) onUsage?.(usage);
+-    return completion;
+-  } catch (error) {
+-    if (isAbortError(error) || error instanceof ChatApiError) throw error;
+-    throw new ChatApiError('响应流连接中断，原请求结果待确认。', 'network');
+-  } finally {
+-    try { await reader.cancel(); } catch { /* A closed transport needs no additional cleanup. */ }
+-    reader.releaseLock();
++    if (!cursor || attempt >= 2) throw new ChatApiError('连接在完成事件前结束，原请求结果待确认。', 'protocol');
+   }
+ }
+
+diff --git a/src/lib/chat-session.ts b/src/lib/chat-session.ts
+index 3c96774..b898f82 100644
+--- a/src/lib/chat-session.ts
++++ b/src/lib/chat-session.ts
+@@ -72,6 +72,8 @@ function writeActiveSession(userId: string, id: string) {
+   catch { /* Server history remains the fallback when tab storage is unavailable. */ }
+ }
+
++const blockedReply = '回答触发内容保护，已停止显示。';
++
+ function hydrateMessages(sessionId: string, rows: StoredChatMessage[]) {
+   const questions = new Map<string, string>();
+   const messages: Message[] = [];
+@@ -87,14 +89,16 @@ function hydrateMessages(sessionId: string, rows: StoredChatMessage[]) {
+     const pending = row.status === 'streaming' || row.status === 'interrupted';
+     if (pending) blockedRequestId = row.requestId;
+     const completed = row.status === 'completed' || row.status === 'stopped';
+-    const content = row.status === 'stopped' ? `${row.content}\n\n[本轮已停止生成]` : row.content;
++    const protectedOutput = row.errorCode === 'CHAT_OUTPUT_BLOCKED';
++    const content = protectedOutput ? '' : row.status === 'stopped' ? `${row.content}\n\n[本轮已停止生成]` : row.content;
+     messages.push({
+       id: row.id, role: 'assistant', content, request: { sessionId, requestId: row.requestId, message: prompt, modelProfile: row.modelProfile },
+       serverMessageId: completed ? row.id : undefined, chatLogId: completed ? row.id : undefined,
+       isStopped: row.status === 'stopped', isError: row.status === 'failed' || row.status === 'interrupted',
+       memoryStatus: completed ? row.memoryStatus : undefined,
+-      events: row.events,
+-      notice: row.status === 'streaming' ? '上次请求仍在处理或状态待确认，请查询原请求结果。'
++      events: protectedOutput ? [] : row.events,
++      notice: protectedOutput ? blockedReply
++        : row.status === 'streaming' ? '上次请求仍在处理或状态待确认，请查询原请求结果。'
+         : row.status === 'interrupted' ? '上次请求异常中断，请新建会话或联系维护者核对。'
+         : row.status === 'failed' ? '上次生成失败，可重新生成。' : memoryNotice(row.memoryStatus),
+       action: row.status === 'streaming' ? 'query' : row.status === 'failed' && row.errorCode === 'GENERATION_FAILED' ? 'regenerate' : undefined,
+@@ -415,6 +419,12 @@ export class ChatSessionController {
+         this.update({ notice: isAbortError(error) ? '已取消创建会话，输入已保留。' : `创建会话失败：${error instanceof Error ? error.message : '请重试'}` });
+         return;
+       }
++      if (error instanceof ChatApiError && error.status === 422 && error.code === 'CHAT_INPUT_BLOCKED') {
++        // 入口拒绝的消息没有提交。移除本地占位和内容，避免把原文用作会话标题。
++        this.update({ messages: this.state.messages.filter(m => m.request?.requestId !== requestId),
++          notice: '消息含有敏感内容，请移除后重试。', blockedRequestId: null });
++        return;
++      }
+       this.accountUsage(requestId);
+       if (isAbortError(error)) {
+         this.patchMessage(assistantId, { isStreaming: false, stopRequested: true, action: 'query',
+@@ -423,11 +433,19 @@ export class ChatSessionController {
+         return;
+       }
+       const failure = error instanceof ChatApiError ? error : new ChatApiError('请求结果待确认。', 'protocol');
++      if (failure.source === 'sse' && failure.code === 'CHAT_OUTPUT_BLOCKED') {
++        // 终态已确认，清除已经渲染的片段和来源，不对被拦截内容提供重试。
++        this.patchMessage(assistantId, { content: '', events: [], isStreaming: false, isError: true,
++          notice: blockedReply, action: undefined, failure: { source: failure.source, code: failure.code } });
++        this.update({ blockedRequestId: null });
++        return;
++      }
+       const regenerable = failure.source === 'sse' && failure.code === 'GENERATION_FAILED';
+       const uncertain = failure.source === 'network' || failure.source === 'protocol' || failure.status === 409;
+       let notice = failure.message;
+       if (uncertain) notice += ' 原请求结果待确认，请查询原请求结果；不要直接重新生成。';
+       if (failure.status === 404) notice = '会话不可用，请新建会话。';
++      if (failure.status === 410) notice = '续传记录已过期，请刷新页面查看会话历史。';
+       if (failure.status === 422) notice = '请求参数不符合要求，请核对消息和 UUID。';
+       if (failure.code === 'SAVE_FAILED' || failure.code === 'CHECKPOINT_RECOVERY_REQUIRED') notice += ' 请新建会话或联系维护者核对，不要重复生成。';
+       this.patchMessage(assistantId, { isStreaming: false, isError: true, notice,
+diff --git a/tests/chat-resume.test.ts b/tests/chat-resume.test.ts
+new file mode 100644
+index 0000000..7bdda7a
+--- /dev/null
++++ b/tests/chat-resume.test.ts
+@@ -0,0 +1,200 @@
++import assert from 'node:assert/strict';
++import { afterEach, test } from 'node:test';
++import { ChatApiError, streamChat } from '../src/lib/api.ts';
++
++const originalFetch = globalThis.fetch;
++afterEach(() => { globalThis.fetch = originalFetch; });
++const sid = '00000000-0000-4000-8000-000000000001';
++const rid = '00000000-0000-4000-8000-000000000002';
++const mid = '00000000-0000-4000-8000-000000000003';
++const opts = { message: '资料', sessionId: sid, requestId: rid, modelProfile: 'primary',
++  accessToken: 'fixture', onToken: () => {} };
++const step = { id: sid, message_id: mid, sequence: 1, stage: 'research', status: 'started',
++  summary: '正在查询', sources: [], created_at: '2026-12-30T00:00:00Z' };
++const usage = { available: true, input_tokens: 2, output_tokens: 1, total_tokens: 3, models: {} };
++const terminal = { session_id: sid, request_id: rid, message_id: mid, chat_log_id: mid, answer: '答案', replayed: true };
++const id = (n: number) => mid + ':' + n;
++const frame = (n: number, name: string, value: unknown) =>
++  'event: ' + name + '\r\nid: ' + id(n) + '\r\ndata: ' + JSON.stringify(value) + '\r\n\r\n';
++const token = frame(1, 'token', { content: '答' });
++const bytes = (str: string) => new TextEncoder().encode(str);
++const protocol = (e: unknown) => e instanceof ChatApiError && e.source === 'protocol';
++const aborted = (e: unknown) => e instanceof DOMException && e.name === 'AbortError';
++function stream(parts: Uint8Array[], start?: string, disconnect = false) {
++  return new Response(new ReadableStream({
++    pull(c) {
++      if (parts.length) c.enqueue(parts.shift()!);
++      else if (disconnect) c.error(new TypeError('connection lost'));
++      else c.close();
++    },
++  }), { headers: { 'Content-Type': 'text/event-stream', ...(start ? { 'X-Chat-Stream-ID': start } : {}) } });
++}
++
++test('resumes twice with identical request and handles overlapping tokens, steps and usage exactly once', async () => {
++  const controller = new AbortController();
++  const calls: RequestInit[] = [];
++  const seen: string[] = [];
++  const research = frame(2, 'agent_step', step);
++  const reply = frame(3, 'token', { content: '案' });
++  const bill = frame(4, 'usage', usage);
++  const done = frame(5, 'done', terminal);
++  const attachments = [{ id: sid, filename: '文档', size: 123, mimeType: 'text/plain' }];
++  globalThis.fetch = async (_url, init) => {
++    calls.push(init!);
++    switch (calls.length) {
++      case 1:
++        // 正确游标只到 2。第三帧中途断线，连一个 UTF-8 字符都未传完整。
++        return stream([bytes(token + research), bytes(reply).slice(0, bytes(reply.split('案')[0]).length + 1)], id(0));
++      case 2: return stream([bytes(token + research + reply + bill)], id(2), true);
++      default: return stream(Array.from(bytes(bill + done), b => new Uint8Array([b])), id(4));
++    }
++  };
++  const result = await streamChat({ ...opts, signal: controller.signal, attachments,
++    onToken: t => seen.push(t), onUsage: u => seen.push('usage ' + u.total_tokens),
++    onAgentStep: e => seen.push(e.summary) });
++  assert.equal(result.answer, '答案');
++  assert.equal(result.replayed, true);
++  assert.deepEqual(seen, ['答', '正在查询', '案', 'usage 3']);
++  assert.deepEqual(calls.map(c => new Headers(c.headers).get('Last-Event-ID')), [null, id(2), id(4)]);
++  for (const call of calls) {
++    assert.equal(call.method, 'POST');
++    assert.equal(call.body, calls[0].body);
++    assert.equal(call.signal, controller.signal);
++    assert.equal(new Headers(call.headers).get('Authorization'), 'Bearer fixture');
++  }
++  assert.deepEqual(JSON.parse(String(calls[0].body)), { message: opts.message, session_id: sid,
++    request_id: rid, model_profile: opts.modelProfile, attachments });
++});
++
++test('accepts a verified response header before any complete event, discards unfinished terminal', async () => {
++  const sent: (string | null)[] = [];
++  globalThis.fetch = async (_, init) => {
++    sent.push(new Headers(init?.headers).get('Last-Event-ID'));
++    return sent.length === 1
++      ? stream([bytes(frame(1, 'done', terminal).trimEnd())], id(0))
++      : stream([bytes(frame(1, 'stopped', terminal))], id(0));
++  };
++  assert.equal((await streamChat(opts)).status, 'stopped');
++  assert.deepEqual(sent, [null, id(0)]);
++});
++
++test('first complete id without header enables resume, no duplicated usage on server failure', async () => {
++  const sent: (string | null)[] = [];
++  let charged = 0;
++  const bill = frame(1, 'usage', usage);
++  globalThis.fetch = async (_, init) => {
++    sent.push(new Headers(init?.headers).get('Last-Event-ID'));
++    return sent.length === 1 ? stream([bytes(bill)]) : stream([bytes(bill +
++      frame(2, 'error', { code: 'CHAT_OUTPUT_BLOCKED', message: '回答触发内容保护，已停止显示。' }))]);
++  };
++  await assert.rejects(streamChat({ ...opts, onUsage: () => charged++ }),
++    (e: unknown) => e instanceof ChatApiError && e.source === 'sse' && e.code === 'CHAT_OUTPUT_BLOCKED');
++  assert.equal(charged, 1);
++  assert.deepEqual(sent, [null, id(1)]);
++});
++
++test('never retries without a complete validated cursor', async () => {
++  for (const text of ['', token.trimEnd(), 'event: token\ndata: {"content":"答"}\n\n']) {
++    let requests = 0, emitted = 0;
++    globalThis.fetch = async () => { requests++; return stream([bytes(text)]); };
++    await assert.rejects(streamChat({ ...opts, onToken: () => emitted++ }), protocol);
++    assert.equal(requests, 1);
++    assert.equal(emitted, text.startsWith('event: token\ndata:') ? 1 : 0);
++  }
++});
++
++test('malformed stream, skipped numbers, mixed mode and other message IDs are final protocol failures', async () => {
++  for (const [text, start] of [
++    [token, 'bad'], [token, id(1)], [token, sid + ':0'], [token.replace(id(1), id(0)), id(0)],
++    [token.replace(id(1), mid + ':01')], [token.replace(id(1), mid + ':9007199254740992')],
++    [token.replace(id(1), id(1) + '\nid: ' + id(1))], [token + frame(3, 'done', terminal)],
++    [token + frame(2, 'agent_step', { ...step, message_id: rid })],
++    [token + frame(2, 'token', { content: '案' }).replace(id(2), sid + ':2')],
++    [token + frame(2, 'done', { ...terminal, message_id: sid })],
++    [token + frame(2, 'done', { ...terminal, request_id: sid })],
++    [token + 'event: token\ndata: {"content":"mixed"}\n\n'],
++    ['event: token\ndata: {"content":"mixed"}\n\n' + token],
++    [token + 'event: token\nid: ' + id(2) + '\ndata: bad\n\n'],
++    [token + 'id: ' + id(2) + '\n\n'], [token + 'event: token\n\n'],
++  ]) {
++    let sent = 0;
++    globalThis.fetch = async () => { sent++; return stream([bytes(text)], start); };
++    await assert.rejects(streamChat(opts), protocol);
++    assert.equal(sent, 1);
++  }
++});
++
++test('a rejected resume, mismatched response header, or 204 cannot trigger another POST', async () => {
++  for (const status of [204, 401, 403, 404, 409, 410, 422, 500, 'mismatch']) {
++    let sent = 0;
++    globalThis.fetch = async () => {
++      if (++sent === 1) return stream([bytes(token)]);
++      return status === 'mismatch' ? stream([bytes(frame(2, 'done', terminal))], id(0)) :
++        new Response(null, { status: Number(status) });
++    };
++    await assert.rejects(streamChat(opts), status === 204 || status === 'mismatch' ? protocol :
++      (e: unknown) => e instanceof ChatApiError && e.source === 'http' && e.status === status);
++    assert.equal(sent, 2);
++  }
++});
++
++test('bounded reconnect attempts reuse last verified cursor even on fetch failure', async () => {
++  const sent: (string | null)[] = [];
++  globalThis.fetch = async (_, init) => {
++    sent.push(new Headers(init?.headers).get('Last-Event-ID'));
++    if (sent.length === 1) return stream([bytes(token)]);
++    throw new TypeError('network failed');
++  };
++  await assert.rejects(streamChat(opts), (e: unknown) => e instanceof ChatApiError && e.source === 'network');
++  assert.deepEqual(sent, [null, id(1), id(1)]);
++});
++
++test('explicit stop cancels a pending reader, even if the transport ignores the abort signal', async () => {
++  const control = new AbortController();
++  let requests = 0, cancelled = 0;
++  globalThis.fetch = async () => {
++    requests++;
++    return new Response(new ReadableStream({
++      start(c) { c.enqueue(bytes(token)); },
++      cancel() { cancelled++; },
++    }));
++  };
++  await assert.rejects(streamChat({ ...opts, signal: control.signal,
++    onToken: () => setTimeout(() => control.abort(), 0) }), aborted);
++  await assert.rejects(streamChat({ ...opts, signal: control.signal }), aborted);
++  assert.equal(requests, 1);
++  assert.equal(cancelled, 1);
++});
++
++test('two active requests cannot share cursors or token callbacks', async () => {
++  const other = '00000000-0000-4000-8000-000000000004';
++  const requests = new Map<string, (string | null)[]>();
++  globalThis.fetch = async (_, init) => {
++    const requestId = JSON.parse(String(init?.body)).request_id;
++    const previous = requests.get(requestId) ?? [];
++    previous.push(new Headers(init?.headers).get('Last-Event-ID'));
++    requests.set(requestId, previous);
++    const messageId = requestId === rid ? mid : other;
++    const text = previous.length === 1 ? frame(1, 'token', { content: requestId }) :
++      frame(2, 'done', { ...terminal, request_id: requestId, message_id: messageId });
++    return stream([bytes(text.replace(id(previous.length), messageId + ':' + previous.length))]);
++  };
++  const tokens: string[] = [];
++  await Promise.all([rid, sid].map(requestId => streamChat({ ...opts, requestId,
++    onToken: t => { assert.equal(t, requestId); tokens.push(t); } })));
++  assert.deepEqual(tokens.sort(), [sid, rid]);
++  assert.deepEqual(requests.get(rid), [null, mid + ':1']);
++  assert.deepEqual(requests.get(sid), [null, other + ':1']);
++});
++
++test('preserves structured input guard refusal with one request', async () => {
++  let calls = 0;
++  globalThis.fetch = async () => {
++    calls++;
++    return Response.json({ detail: { code: 'CHAT_INPUT_BLOCKED', message: '消息含有敏感内容，请移除后重试。' } },
++      { status: 422 });
++  };
++  await assert.rejects(streamChat(opts), (e: unknown) =>
++    e instanceof ChatApiError && e.source === 'http' && e.status === 422 && e.code === 'CHAT_INPUT_BLOCKED');
++  assert.equal(calls, 1);
++});
+diff --git a/tests/chat-session.test.ts b/tests/chat-session.test.ts
+index 06598d5..40817ad 100644
+--- a/tests/chat-session.test.ts
++++ b/tests/chat-session.test.ts
+@@ -249,3 +249,47 @@ test('multi controller rejects invalid rename titles without calling the server'
+   await assert.rejects(multi.renameSession('s1', 'x'.repeat(201)), /200/);
+   assert.equal(calls, 0);
+ });
++
++test('input refusal removes unsaved text and permits another question without charging usage', async () => {
++  const f = fixture({ stream: async () => { throw new ChatApiError('已拦截', 'http', 422, 'CHAT_INPUT_BLOCKED'); } });
++  f.controller.send('不应保留的敏感内容'); await idle(f.controller);
++  const state = f.controller.getSnapshot();
++  assert.deepEqual(state.messages, []);
++  assert.doesNotMatch(JSON.stringify(state), /不应保留/);
++  assert.match(state.notice, /敏感内容/);
++  assert.equal(state.usageTotals.unknownRequests, 0);
++  assert.equal(f.controller.send('新问题'), true);
++  await idle(f.controller);
++});
++
++test('output refusal clears partial rendering and never offers to replay', async () => {
++  const f = fixture({ stream: async (o: any) => {
++    o.onToken('需要清除的片段');
++    throw new ChatApiError('已拦截', 'sse', undefined, 'CHAT_OUTPUT_BLOCKED');
++  } });
++  f.controller.send('问题'); await idle(f.controller);
++  const bubble = f.controller.getSnapshot().messages[1];
++  assert.equal(bubble.content, '');
++  assert.deepEqual(bubble.events, []);
++  assert.match(bubble.notice!, /内容保护/);
++  assert.equal(f.controller.retry(bubble.id), false);
++  assert.equal(f.controller.send('新问题'), true);
++  await idle(f.controller);
++});
++
++test('restored output refusal cannot display stored partial text', async () => {
++  const f = fixture({
++    recentSession: async () => ({ id: 'saved-session', title: '历史', createdAt: '' }),
++    messages: async () => [
++      { id: 'user', role: 'user', requestId: 'request', content: '问题', status: 'completed' },
++      { id: 'assistant', role: 'assistant', requestId: 'request', content: '旧片段', events: [{}],
++        status: 'failed', errorCode: 'CHAT_OUTPUT_BLOCKED' },
++    ],
++  });
++  await f.controller.restoreRecent();
++  const bubble = f.controller.getSnapshot().messages[1];
++  assert.equal(bubble.content, '');
++  assert.deepEqual(bubble.events, []);
++  assert.match(bubble.notice!, /内容保护/);
++  assert.equal(bubble.action, undefined);
++});

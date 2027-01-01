@@ -1,0 +1,345 @@
+diff --git a/src/App.tsx b/src/App.tsx
+index 26bcca6..a40021c 100644
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -245,7 +245,7 @@ function App() {
+           <div className="flex items-center gap-1 sm:gap-2">
+             {auth.user && accessToken && (
+               <GatewayButton key={auth.user.id} accessToken={accessToken} onUnauthorized={doLogout} sessionId={sessionId}
+-                onOpen={() => setShowUsage(false)} />
++                routed={modelProfiles.some(p => p.fallback_profile)} onOpen={() => setShowUsage(false)} />
+             )}
+             <button type="button" onClick={() => setKnowledgeOpen(true)} aria-label="打开共享知识库"
+               className="top-action inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] transition">
+@@ -451,7 +451,7 @@ function App() {
+             {modelProfiles.length > 0 && <select aria-label="选择聊天模型" value={activeProfile}
+               onChange={event => setActiveProfile(event.target.value)} disabled={loading}
+               className="max-w-full rounded-lg border border-white/10 bg-slate-900 px-2 py-1 text-xs text-slate-200 disabled:opacity-50">
+-              {modelProfiles.map(profile => <option key={profile.id} value={profile.id}>{profile.id} · {profile.model}</option>)}
++              {modelProfiles.map(profile => <option key={profile.id} value={profile.id}>{profile.id} · {profile.model}{profile.fallback_profile && '（备用档位 ' + profile.fallback_profile + '）'}</option>)}
+             </select>}
+             {modelProfilesError && <span className="text-xs text-amber-300">{modelProfilesError}</span>}
+             </div>
+diff --git a/src/components/GatewayButton.tsx b/src/components/GatewayButton.tsx
+index cc73432..c6ba30c 100644
+--- a/src/components/GatewayButton.tsx
++++ b/src/components/GatewayButton.tsx
+@@ -4,6 +4,7 @@ import { Gauge, LoaderCircle } from 'lucide-react';
+ type Panel = typeof import('./GatewayMonitor').default;
+ type Props = {
+   accessToken: string;
++  routed: boolean;
+   sessionId: string | null;
+   onUnauthorized: () => void;
+   onOpen: () => void;
+diff --git a/src/components/GatewayMonitor.css b/src/components/GatewayMonitor.css
+index 3de819f..71d4a8a 100644
+--- a/src/components/GatewayMonitor.css
++++ b/src/components/GatewayMonitor.css
+@@ -31,6 +31,21 @@
+ .gw-toolbar h2 { font-size: 20px; font-weight: 650; }
+ .gw-toolbar h2 svg { color: var(--accent); width: 23px; height: 23px; }
+ .gw-toolbar p { margin-top: 3px; }
++.gw-health { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 18px; padding: 0 24px 16px; }
++.gw-health h3 { flex-wrap: wrap; font-size: 13px; }
++.gw-health h3 small { font-weight: 400; }
++.gw-health ul {
++  flex: 1 1 480px;
++  display: flex;
++  flex-wrap: wrap;
++  gap: 6px 20px;
++  max-height: min(20dvh, 140px);
++  overflow-y: auto;
++  padding: 2px;
++}
++.gw-health ul:focus-visible { outline: 2px solid var(--accent); }
++.gw-health li { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; font-size: 13px; }
++.gw-health .gw-badge { white-space: normal; }
+ .gw-actions button, .gw-alert button, .gw-back {
+   justify-content: center;
+   background: var(--surface-raised);
+@@ -115,6 +130,8 @@
+   .gateway { width: 100vw; height: 100dvh; border-radius: 0; border: 0; }
+   .gw-toolbar { padding: 14px; flex-wrap: wrap; }
+   .gw-toolbar h2 { font-size: 17px; }
++  .gw-health { padding: 0 12px 10px; }
++  .gw-health li { width: 100%; }
+   .gw-toolbar p { font-size: 11px; }
+   .gw-actions { gap: 5px; }
+   .gw-actions button { padding: 7px; font-size: 12px; gap: 4px; }
+diff --git a/src/components/GatewayMonitor.tsx b/src/components/GatewayMonitor.tsx
+index 48f288f..e08ca15 100644
+--- a/src/components/GatewayMonitor.tsx
++++ b/src/components/GatewayMonitor.tsx
+@@ -5,10 +5,10 @@ import {
+ } from 'lucide-react';
+ import useGatewayMonitor from '../hooks/useGatewayMonitor';
+ import type { GatewayDiagnostics, GatewayRun, ToolAuditEvent } from '../lib/api';
+-import { amount, category, costLabel, duration, filters, matching, type Filter, type tokenSnapshot } from '../lib/gateway';
++import { amount, category, circuitLabel, costLabel, duration, filters, matching, type Filter, type tokenSnapshot } from '../lib/gateway';
+ import './GatewayMonitor.css';
+
+-type Auth = { accessToken: string; onUnauthorized: () => void; sessionId: string | null };
++type Auth = { routed: boolean; accessToken: string; onUnauthorized: () => void; sessionId: string | null };
+ type Usage = { tokens: ReturnType<typeof tokenSnapshot> };
+ const states: Record<string, string> = {
+   created: '等待中', running: '执行中', succeeded: '成功', failed: '失败', timed_out: '超时',
+@@ -166,11 +166,11 @@ function RequestDetail({ diagnostics, tokens }: { diagnostics: GatewayDiagnostic
+   </>;
+ }
+
+-export default function GatewayMonitor({ accessToken, onUnauthorized, sessionId, onClose }: Auth & { onClose: () => void }) {
++export default function GatewayMonitor({ accessToken, onUnauthorized, sessionId, routed, onClose }: Auth & { onClose: () => void }) {
+   const dialog = useRef<HTMLDialogElement>(null);
+   const [showDetail, setShowDetail] = useState(false);
+-  const monitor = useGatewayMonitor(accessToken, onUnauthorized);
+-  const { runs, filtered, selected, filter, pinned, detail, busy, error, updated, automatic } = monitor;
++  const monitor = useGatewayMonitor(accessToken, onUnauthorized, routed);
++  const { runs, filtered, selected, filter, pinned, detail, busy, error, updated, automatic, health } = monitor;
+
+   useLayoutEffect(() => {
+     const node = dialog.current!;
+@@ -202,6 +202,19 @@ export default function GatewayMonitor({ accessToken, onUnauthorized, sessionId,
+         <button type="button" aria-label="关闭网关监控" title="关闭" onClick={onClose}><X aria-hidden /></button>
+       </div>
+     </div>
++    {health && <section className="gw-health" aria-labelledby="gw-health-title">
++      <h3 id="gw-health-title">模型熔断
++        <small>单个工作进程 · {health.at.toLocaleTimeString('zh-CN', { hour12: false })}</small>
++      </h3>
++      <ul tabIndex={0} aria-label="各档位熔断状态">
++        {health.items.map(item => <li key={item.profile}>
++          <b>{item.profile}</b>
++          <span className="gw-badge" data-tone={item.state === 'closed' ? 'succeeded' :
++            item.state === 'open' ? 'issue' : 'active'}>{circuitLabel(item)}</span>
++          <small>连续失败 {item.failures} 次</small>
++        </li>)}
++      </ul>
++    </section>}
+     <nav aria-label="按请求状态筛选" className="gw-filters">
+       {(Object.keys(filters) as Filter[]).map(key =>
+         <button key={key} type="button" aria-pressed={filter === key} data-tone={key}
+diff --git a/src/hooks/useGatewayMonitor.ts b/src/hooks/useGatewayMonitor.ts
+index 12563e8..d646101 100644
+--- a/src/hooks/useGatewayMonitor.ts
++++ b/src/hooks/useGatewayMonitor.ts
+@@ -1,14 +1,15 @@
+ import { useEffect, useReducer, useState } from 'react';
+ import {
+-  ChatApiError, getRecentRuns, getRunDiagnostics, getRunMetrics, isUnauthorizedError,
+-  type GatewayDiagnostics, type GatewayRun,
++  ChatApiError, getModelHealth, getRecentRuns, getRunDiagnostics, getRunMetrics, isUnauthorizedError,
++  type GatewayDiagnostics, type GatewayRun, type ModelHealth,
+ } from '../lib/api';
+ import { matching, pickRun, tokenSnapshot, type Filter } from '../lib/gateway';
+
+ type Detail = { diagnostics: GatewayDiagnostics; tokens: ReturnType<typeof tokenSnapshot> };
+ const interval = 5_000;
+
+-export default function useGatewayMonitor(accessToken: string, onUnauthorized: () => void) {
++export default function useGatewayMonitor(accessToken: string, onUnauthorized: () => void, routed: boolean) {
++  const [health, setHealth] = useState<{ items: ModelHealth[]; at: Date } | null>(null);
+   const [runs, setRuns] = useState<GatewayRun[]>([]);
+   const [detail, setDetail] = useState<Detail | null>(null);
+   const [filter, setFilter] = useState<Filter>('all');
+@@ -21,6 +22,21 @@ export default function useGatewayMonitor(accessToken: string, onUnauthorized: (
+   const filtered = matching(runs, filter);
+   const selected = pickRun(filtered, pinned);
+
++  // 单个进程的观测值独立刷新。旧后端或异常响应不阻塞列表，也不沿用上次的健康状态。
++  useEffect(() => {
++    if (!routed) { setHealth(null); return; }
++    const controller = new AbortController();
++    const timer = window.setTimeout(() => { controller.abort(); setHealth(null); }, interval);
++    void getModelHealth(accessToken, controller.signal).then(items => {
++      if (!controller.signal.aborted) setHealth(items.length ? { items, at: new Date() } : null);
++    }).catch(cause => {
++      if (controller.signal.aborted) return;
++      setHealth(null);
++      if (isUnauthorizedError(cause)) onUnauthorized();
++    }).finally(() => window.clearTimeout(timer));
++    return () => { window.clearTimeout(timer); controller.abort(); };
++  }, [accessToken, routed, onUnauthorized, revision]);
++
+   // 上一轮读取完成后才计时，避免慢请求期间累积轮询。
+   useEffect(() => {
+     if (!automatic || busy) return;
+@@ -97,6 +113,6 @@ export default function useGatewayMonitor(accessToken: string, onUnauthorized: (
+     detail: selected && detail?.diagnostics.run.run_id === selected.run_id &&
+       detail.diagnostics.run.status === selected.status &&
+       detail.diagnostics.run.recovery_required === selected.recovery_required ? detail : null,
+-    busy, error, updated, automatic, setAutomatic, refresh,
++    busy, error, updated, automatic, setAutomatic, refresh, health,
+   };
+ }
+diff --git a/src/lib/api.ts b/src/lib/api.ts
+index 321f1af..43e07bb 100644
+--- a/src/lib/api.ts
++++ b/src/lib/api.ts
+@@ -75,19 +75,30 @@ export type ChatCompletion = {
+   requestId: string; messageId: string; chatLogId: string; replayed: boolean;
+   memoryStatus: MemoryStatus;
+ };
+-export type ModelProfile = { id: string; model: string };
++export type ModelProfile = { id: string; model: string; fallback_profile?: string };
++const isProfileId = (v: unknown): v is string => typeof v === 'string' && /^[a-z][a-z0-9_-]{0,31}$/.test(v);
+ export async function getModelProfiles(accessToken: string, signal?: AbortSignal): Promise<{ items: ModelProfile[]; defaultProfile: string }> {
+   const payload = await responseJson(await apiFetch('/api/models', { headers: headers(accessToken), signal }));
+   if (!isRecord(payload) || !isRecord(payload.data) || !Array.isArray(payload.data.items) ||
+       typeof payload.data.default !== 'string') throw new ChatApiError('模型档位响应格式无效。', 'protocol');
+   const defaultProfile = payload.data.default;
+-  const items = payload.data.items.map((item: unknown) => {
+-    if (!isRecord(item) || typeof item.id !== 'string' || typeof item.model !== 'string')
++  const items = payload.data.items.map((item: unknown): ModelProfile => {
++    if (!isRecord(item) || !isProfileId(item.id) || typeof item.model !== 'string' || !item.model.trim() ||
++        (item.fallback_profile !== undefined && !isProfileId(item.fallback_profile)))
+       throw new ChatApiError('模型档位字段无效。', 'protocol');
+-    return { id: item.id, model: item.model };
++    const profile: ModelProfile = { id: item.id, model: item.model };
++    if (isProfileId(item.fallback_profile)) profile.fallback_profile = item.fallback_profile;
++    return profile;
+   });
+-  if (!items.some(item => item.id === defaultProfile))
+-    throw new ChatApiError('默认模型档位不存在。', 'protocol');
++  const profiles = new Map(items.map(item => [item.id, item]));
++  if (profiles.size !== items.length || items.length > 10 || !profiles.has(defaultProfile))
++    throw new ChatApiError('模型档位列表无效。', 'protocol');
++  for (const item of items) {
++    if (!item.fallback_profile) continue;
++    const backup = profiles.get(item.fallback_profile);
++    if (!backup || backup.fallback_profile || backup.model.trim() === item.model.trim())
++      throw new ChatApiError('备用模型档位无效。', 'protocol');
++  }
+   return { items, defaultProfile };
+ }
+ export type AttachmentMeta = { id: string; filename: string; mimeType: string; size: number };
+@@ -836,6 +847,28 @@ const isCurrency = (v: unknown) => isText(v) && /^[A-Z]{3}$/.test(v);
+ const isAmount = (v: unknown) => isText(v) && /^\d+(?:\.\d+)?(?:E[+-]?\d+)?$/.test(v);
+ const isRunStatus = (v: unknown) => gatewayStatuses.some(status => status === v);
+
++export type ModelHealth = {
++  profile: string; state: 'closed' | 'open' | 'half_open'; failures: number; retry_after_seconds: number;
++};
++
++export async function getModelHealth(token: string, signal?: AbortSignal): Promise<ModelHealth[]> {
++  const data = await gatewayData('/api/models/health', token, signal);
++  if (data.scope !== 'worker' || !Array.isArray(data.items) || data.items.length > 10)
++    throw new ChatApiError('模型健康状态格式无效。', 'protocol');
++  const seen = new Set<string>();
++  return data.items.map((item: unknown): ModelHealth => {
++    if (!isRecord(item) || !isProfileId(item.profile) || seen.has(item.profile) ||
++        (item.state !== 'closed' && item.state !== 'open' && item.state !== 'half_open') ||
++        !isCount(item.failures) || typeof item.retry_after_seconds !== 'number' ||
++        !Number.isFinite(item.retry_after_seconds) || item.retry_after_seconds < 0 ||
++        (item.state !== 'open' && item.retry_after_seconds !== 0))
++      throw new ChatApiError('模型熔断状态无效。', 'protocol');
++    seen.add(item.profile);
++    return { profile: item.profile, state: item.state, failures: item.failures,
++      retry_after_seconds: item.retry_after_seconds };
++  });
++}
++
+ function isToolAuditEvent(v: unknown): v is ToolAuditEvent {
+   return isRecord(v) && isUuid(v.call_id) && isText(v.tool_name) && v.tool_name.length <= 48 &&
+     (v.scope === 'chat' || v.scope === 'research' || v.scope === 'knowledge') &&
+diff --git a/src/lib/gateway.ts b/src/lib/gateway.ts
+index 8e284b4..6320d4e 100644
+--- a/src/lib/gateway.ts
++++ b/src/lib/gateway.ts
+@@ -1,4 +1,4 @@
+-import type { GatewayDiagnostics, GatewayMetrics, GatewayRun } from './api.ts';
++import type { GatewayDiagnostics, GatewayMetrics, GatewayRun, ModelHealth } from './api.ts';
+
+ export const filters = {
+   all: '全部', active: '进行中', succeeded: '成功', issue: '异常', cancelled: '已取消',
+@@ -14,6 +14,13 @@ export function category(run: GatewayRun): Exclude<Filter, 'all'> {
+   }
+ }
+
++// 冷却时间是采样值，归零后要等下一次请求探测，不能显示为已恢复。
++export function circuitLabel(item: ModelHealth) {
++  if (item.state === 'closed') return '未熔断';
++  if (item.state === 'half_open') return '半开探测中';
++  return item.retry_after_seconds > 0 ? '熔断中 · 冷却剩余 ' + Math.ceil(item.retry_after_seconds) + ' 秒' : '熔断中 · 待探测';
++}
++
+ export function matching(runs: GatewayRun[], filter: Filter) {
+   return filter === 'all' ? runs : runs.filter(run => category(run) === filter);
+ }
+diff --git a/tests/gateway-api.test.ts b/tests/gateway-api.test.ts
+index 7bca151..e89efe1 100644
+--- a/tests/gateway-api.test.ts
++++ b/tests/gateway-api.test.ts
+@@ -1,8 +1,8 @@
+ import assert from 'node:assert/strict';
+ import { afterEach, test } from 'node:test';
+-import { amount, category, costLabel, duration, matching, pickRun, tokenSnapshot } from '../src/lib/gateway.ts';
++import { amount, category, circuitLabel, costLabel, duration, matching, pickRun, tokenSnapshot } from '../src/lib/gateway.ts';
+ import {
+-  ChatApiError, getRecentRuns, getRunDiagnostics, getRunMetrics,
++  ChatApiError, getModelHealth, getModelProfiles, getRecentRuns, getRunDiagnostics, getRunMetrics,
+   type GatewayDiagnostics, type GatewayMetrics, type GatewayRun,
+ } from '../src/lib/api.ts';
+
+@@ -41,6 +41,7 @@ function mock(data: unknown) { globalThis.fetch = async () => response(data); }
+ test('gateway reads are authenticated, abortable GETs through the proxy with no cache', async () => {
+   const { signal } = new AbortController();
+   const replies = new Map<string, unknown>([
++    ['/api/api/models/health', { scope: 'worker', items: [] }],
+     ['/api/api/runs/recent?limit=20', { items: [run] }],
+     [`/api/api/sessions/${run.session_id}/requests/${run.request_id}/diagnostics`, detail],
+     [`/api/api/runs/${run.run_id}/metrics`, metrics],
+@@ -53,11 +54,53 @@ test('gateway reads are authenticated, abortable GETs through the proxy with no
+     assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer fixture');
+     return response(replies.get(String(url)));
+   };
++  assert.deepEqual(await getModelHealth('fixture', signal), []);
+   assert.deepEqual(await getRecentRuns('fixture', signal), [run]);
+   assert.deepEqual(await getRunDiagnostics('fixture', run, signal), detail);
+   assert.deepEqual(await getRunMetrics('fixture', run.run_id, signal), metrics);
+ });
+
++test('model picker accepts legacy profiles and exposes only the configured fallback', async () => {
++  const primary = { id: 'default', model: 'model-a' };
++  const routed = { ...primary, fallback_profile: 'backup' };
++  const backup = { id: 'backup', model: 'model-b' };
++  for (const items of [[primary], [routed, backup]]) {
++    mock({ default: 'default', items: items.map(item => ({ ...item, key: 'ignored' })) });
++    assert.deepEqual(await getModelProfiles('fixture'), { items, defaultProfile: 'default' });
++  }
++  for (const items of [[routed], [primary, primary], [backup], [{ ...routed, fallback_profile: null }],
++    [{ ...routed, fallback_profile: 'default' }], [routed, { ...backup, fallback_profile: 'default' }],
++    [routed, { ...backup, model: primary.model }], [primary, { ...backup, id: 'bad id' }]]) {
++    mock({ default: 'default', items });
++    await assert.rejects(getModelProfiles('fixture'), protocol);
++  }
++});
++
++test('worker circuit labels distinguish cooldown, waiting for a probe and half-open', async () => {
++  const opened = { profile: 'main', state: 'open', failures: 3, retry_after_seconds: 12.1 };
++  const items = [opened, { ...opened, profile: 'other', retry_after_seconds: 0 },
++    { ...opened, profile: 'probe', state: 'half_open', retry_after_seconds: 0 },
++    { profile: 'backup', state: 'closed', failures: 0, retry_after_seconds: 0 }];
++  mock({ scope: 'worker', items });
++  const health = await getModelHealth('fixture');
++  assert.deepEqual(health, items);
++  assert.deepEqual(health.map(circuitLabel), ['熔断中 · 冷却剩余 13 秒', '熔断中 · 待探测', '半开探测中', '未熔断']);
++  for (const data of [{ scope: 'cluster', items }, { scope: 'worker', items: [opened, opened] },
++    ...[{ state: 'unknown' }, { state: 'closed' }, { profile: '' }, { failures: -1 }, { failures: 0.3 },
++      { retry_after_seconds: -1 }, { retry_after_seconds: '2' }].map(change =>
++      ({ scope: 'worker', items: [{ ...opened, ...change }] }))]) {
++    mock(data);
++    await assert.rejects(getModelHealth('fixture'), protocol);
++  }
++});
++
++test('optional health endpoint on an older server does not affect request listing', async () => {
++  globalThis.fetch = async url => String(url).endsWith('/models/health')
++    ? new Response(null, { status: 404 }) : response({ items: [run] });
++  await assert.rejects(getModelHealth('fixture'), (e: unknown) => e instanceof ChatApiError && e.status === 404);
++  assert.deepEqual(await getRecentRuns('fixture'), [run]);
++});
++
+ test('empty list, missing reservation, and zero calls remain distinct from unknown usage', async () => {
+   mock({ items: [] });
+   assert.deepEqual(await getRecentRuns('fixture'), []);

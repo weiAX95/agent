@@ -33,6 +33,8 @@ class ProviderUsageParser:
     def __init__(self):
         self._buffer = bytearray()
         self._sse = False
+        self._pending_done = False
+        self.completed = False
         self.usage: TokenUsage | None = None
 
     def feed(self, chunk: bytes) -> None:
@@ -47,7 +49,12 @@ class ProviderUsageParser:
         while b"\n" in self._buffer:
             line, _, rest = self._buffer.partition(b"\n")
             self._buffer = bytearray(rest)
-            if not line.startswith(b"data:"):
+            # SDK 在 [DONE] 帧后主动关闭连接，未必继续读到底层 EOF。
+            # 只接受以空行收尾的整帧，不把正文中的同名文本或截断帧当作正常结束。
+            if self._pending_done and not line.rstrip(b"\r"):
+                self.completed = True
+            self._pending_done = line.startswith(b"data:") and line[5:].strip() == b"[DONE]"
+            if self._pending_done or not line.startswith(b"data:"):
                 continue
             try:
                 candidate = usage_from_payload(json.loads(line[5:].strip()))

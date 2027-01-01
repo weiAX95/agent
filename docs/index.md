@@ -1,11 +1,13 @@
 # 项目文档导航
 
-更新日期：2026-12-16。以下“当前”表示与仓库现有代码对照后的说明，不表示真实环境已验收。前端位于独立目录 `../web/my-app`，补丁随后端保留在 `patches/`。
+更新日期：2026-12-31。以下“当前”表示与仓库现有代码对照后的说明，不表示真实环境已验收。前端位于独立目录 `../web/my-app`，补丁随后端保留在 `patches/`。
 
 ## 当前实现
 
 | 主题 | 从这里读起 |
 | --- | --- |
+| 工具与 MCP | [用户授权、审批、沙箱、审计与部署](ai_gateway_m6_progress.md) |
+| 聊天内容与续传 | [输入输出保护、事件续传、精确缓存与清理](ai_gateway_m7_progress.md) |
 | 产品版本与下一步 | [产品路线](../tasks/plan.md)、[执行清单](../tasks/todo.md) |
 | 目标到计划草稿 | [T3 接口与状态](plan_draft_current.md)、[实施步骤](../tasks/plan_draft_t3.md) |
 | 计划草稿结构修正 | [一次修正与取消边界](plan_schema_repair.md)、[第三轮验收](plan_schema_repair_results_20261210.md) |

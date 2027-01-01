@@ -5,6 +5,8 @@
 > 适用范围：`weiAX95/agent`；前端另位于本地 React 工程，当前文档不假定前端已同步到 Git 仓库。  
 > 规则：本页的“实现 / 验证”以证据为准，不把设计、接口声明或离线模拟视作生产验收。
 
+本文保留最初的交付基线。后续进展见 [M5 模型路由](ai_gateway_current.md)、[M6 工具与 MCP 安全治理](ai_gateway_m6_progress.md) 和 [M7 聊天保护与续传](ai_gateway_m7_progress.md)。
+
 ## 1. 目标与非目标
 
 建设可演进、可审计、多用户隔离的 **AI Gateway（模型入口与治理）+ Agent Runtime（受约束的 Agent 执行）**。先在既有 FastAPI 代码库内以模块化单体实现清晰边界；在指标、流量和故障隔离需求明确前，不急于拆微服务。
@@ -120,7 +122,7 @@ Control Plane（策略版本、价目表、租户配置、凭据引用、审计�
 
 - 既有 PostgreSQL checkpoint 与消息分别提交，部分执行可能已写 checkpoint 却未完成消息事务，恢复时不可盲目重放。
 - 现有 `UsageMetadataCallbackHandler` 的聚合结果不一定包含所有被调用 provider 的精确用量。
-- 当前 SSE 只支持终态重放，缺每条事件 ID 与 `Last-Event-ID`；不能宣称 token 级断点续传。
+- 最初的 SSE 仅支持终态重放。[M7](ai_gateway_m7_progress.md) 增加了按已提交事件续传的能力。一次事件可以合并多个模型片段。
 - 当前多模型档位是**手动配置/选择**，不等价于策略路由。
 - 私有本地工作区可能包含尚未推送的变动；本分支基于远端 main，合并/应用之前应先对照本地 `git status` 和 diff。
 

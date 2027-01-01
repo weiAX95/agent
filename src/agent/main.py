@@ -15,6 +15,8 @@ from src.agent.memory.decisions import (
 )
 from src.agent.memory.store import replace_memory, save_to_memory
 from src.agent.progress_tool import progress_tool
+from src.agent.mcp_sandbox import study_budget
+from src.agent.tool_guard import ToolGuard, propose_task_progress
 from src.agent.research_agent import build_research_tool
 from src.agent.task_tool import ChatAgentContext, read_plan_review, read_today_tasks
 from src.agent.web_tools import fetch_webpage, search_knowledge_base, search_web
@@ -36,17 +38,19 @@ def build_agent(checkpointer, profile: str | None = None, initialize: bool = Tru
         initialize_memory_decisions()
     llm = get_llm(profile)
     # 子 Agent 的入口：这里得到的是名为 research 的工具包装，不是子 Agent 的内部状态。
-    # 网页/知识库工具只交给子 Agent；主 Agent 看见的工具是 research 和 report_progress。
+    # 网页工具仅交给研究子图。两层都对工具请求施加独立白名单。
     research = build_research_tool(llm, tools)
     # 主 Agent：接收用户问题，决定是否调用 research，并用 checkpointer 保存会话上下文。
     # 调用 research 时，模型给出 query；工具返回 JSON，作为 ToolMessage 进入主 Agent 的消息流。
     return create_agent(
         model=llm,
-        tools=[research, progress_tool, read_today_tasks, read_plan_review],
+        tools=[research, progress_tool, read_today_tasks, read_plan_review,
+               study_budget, propose_task_progress],
         checkpointer=checkpointer,
         context_schema=ChatAgentContext,
         middleware=[
             conversation_prompt,
+            ToolGuard("chat"),
             ToolCallLimitMiddleware(
                 tool_name="research", run_limit=2, exit_behavior="continue"
             ),

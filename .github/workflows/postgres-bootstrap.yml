@@ -33,3 +33,30 @@ jobs:
         env:
           BOOTSTRAP_TEST_POSTGRES_URL: postgresql+psycopg://postgres:disposable-ci-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/agent_bootstrap_test
         run: python -m unittest discover -s tests -p 'test_bootstrap_postgres.py' -v
+      - name: Install tool approval test dependencies
+        run: >-
+          python -m pip install 'sqlalchemy[asyncio]==2.0.52' asyncpg==0.31.0
+          aiosqlite==0.22.1 fastapi==0.141.1 httpx==0.28.1 pydantic-settings==2.15.0
+          PyJWT==2.15.1 langchain-core==1.6.2
+      - name: Verify approval replay with two PostgreSQL connections
+        env:
+          POSTGRES_PORT: ${{ job.services.postgres.ports[5432] }}
+          DATABASE_URL: 'sqlite+aiosqlite:///:memory:'
+          JWT_SIGNING_KEY: 'offline-test-only-key-never-use-in-production'
+          JWT_VERIFYING_KEY: 'offline-test-only-key-never-use-in-production'
+          JWT_ISSUER: offline-tests
+          JWT_AUDIENCE: offline-tests
+        run: |
+          python - <<'PY'
+          import os
+          import unittest
+          import psycopg
+          address = "postgres:disposable-ci-only@127.0.0.1:" + os.environ["POSTGRES_PORT"]
+          with psycopg.connect("postgresql://" + address + "/postgres", autocommit=True) as db:
+              db.execute("CREATE DATABASE gateway_tool_test")
+          os.environ["TOOL_APPROVAL_TEST_POSTGRES_URL"] = "postgresql+asyncpg://" + address + "/gateway_tool_test"
+          tests = unittest.defaultTestLoader.discover("tests", pattern="test_tool_approvals.py")
+          result = unittest.TextTestRunner(verbosity=2).run(tests)
+          if not result.testsRun or result.skipped or not result.wasSuccessful():
+              raise SystemExit(1)
+          PY

@@ -13,8 +13,15 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.responses import StreamingResponse
 
 from api.chat_storage import ChatTurn
+from api.stream_journal import HEADERS, StreamJournal
+from src.agent.chat_guardrails import GuardrailViolation, OutputGuard, check_output
+from src.agent.exact_cache import begin_cache_turn, end_cache_turn, publish_cache_turn
+from api.tool_audit import append_tool_event
+from src.agent.tool_guard import ToolSession, active_tools
+from src.agent.tool_policy import permissions_for
 from api.gateway_errors import GATEWAY_ERROR_MESSAGES
 from src.agent.model_gateway import MODEL_ERROR_MESSAGES, classify_model_error
+from src.agent.model_routing import RunRoute
 from src.agent.llm import active_model_profile
 from src.agent.physical_transport import MeteredRun, active_metered_run
 from src.agent.run_policy import RunLimitError
@@ -36,8 +43,9 @@ class ChatRequest(BaseModel):
         return value
 
 
-def encode_event(name: str, payload: dict) -> str:
-    return f"event: {name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+def encode_event(name: str, payload: dict, cursor: str | None = None) -> str:
+    line = f"id: {cursor}\n" if cursor else ""
+    return f"event: {name}\n{line}data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
 def terminal_event(turn: ChatTurn):
@@ -62,25 +70,45 @@ def persisted_chat_response(turn, agent, chat_stream, usage_payload,
                             model_profile=None, trace_id=None, run_admission=None):
     async def replay():
         name, payload = terminal_event(turn)
+        # 无游标的历史请求仍只回终态，按当前内容策略复查留存答案。
+        if "answer" in payload:
+            try:
+                check_output(payload["answer"])
+            except GuardrailViolation as exc:
+                logger.warning("chat_guard request_id=%s stage=replay reason=%s", turn.request_id, exc.reason)
+                name, payload = "error", {"code": exc.code, "message": GATEWAY_ERROR_MESSAGES[exc.code]}
         yield encode_event(name, payload)
 
     async def stream():
         queue = asyncio.Queue()
+        journal = StreamJournal(turn, queue)
+        guard = OutputGuard()
         usage = UsageMetadataCallbackHandler()
         partial = ""
         last_saved = time.monotonic()
         started_at = last_saved
         first_token_at = None
         controller = None
+        routing = None
 
         async def on_token(token):
-            nonlocal partial, last_saved, first_token_at
             if controller is not None:
                 controller.check_active()
+            if routing is not None:
+                routing.seal()
+            approved = guard.feed(token)
+            await release(approved)
+            # 停止时只允许已通过检查的文本进入恢复用的检查点。
+            return approved
+
+        async def release(token):
+            nonlocal partial, last_saved, first_token_at
+            if not token:
+                return
             if first_token_at is None:
                 first_token_at = time.monotonic()
             partial += token
-            await queue.put(("token", {"content": token}))
+            await journal.token(token)
             # One producer owns the DB session. Do not write on every token.
             if time.monotonic() - last_saved >= 1:
                 await turn.save_partial(partial)
@@ -110,13 +138,14 @@ def persisted_chat_response(turn, agent, chat_stream, usage_payload,
                         summary += (f"：待办 {counts['todo']} 项、进行中 {counts['in_progress']} 项、"
                                     f"已完成 {counts['done']} 项；成果仅为用户记录")
                 event = await turn.append_event("answer", status, summary)
-                await queue.put(("agent_step", event))
+                await journal.flush(event)
                 return
             if agent_name == "progress" and status == "started" and isinstance(details, dict):
                 summary = details.get("summary")
                 if isinstance(summary, str) and summary.strip():
+                    check_output(summary)
                     event = await turn.append_event("answer", "started", summary.strip()[:240])
-                    await queue.put(("agent_step", event))
+                    await journal.flush(event)
                 return
             if agent_name != "research" or status not in {"started", "completed", "failed"}:
                 return
@@ -126,14 +155,16 @@ def persisted_chat_response(turn, agent, chat_stream, usage_payload,
             if status == "completed" and isinstance(details, dict) and details.get("reason") == "no_results":
                 summaries["completed"] = "未找到可核对的资料"
             sources = details.get("sources", []) if isinstance(details, dict) else []
+            check_output(json.dumps(sources, ensure_ascii=False))
             event = await turn.append_event("research", status, summaries[status], sources)
-            await queue.put(("agent_step", event))
+            await journal.flush(event)
 
         async def record_failure(code, content, interrupted=False):
             event = await turn.append_event("answer", "stopped" if interrupted else "failed",
                                             "生成异常中断" if interrupted else "回答生成失败")
-            await queue.put(("agent_step", event))
-            await turn.finish("interrupted" if interrupted else "failed", content, code)
+            await journal.flush(event)
+            await journal.finish(None if interrupted else usage_payload(usage),
+                                 "interrupted" if interrupted else "failed", content, code)
             logger.info(
                 "chat_gateway request_id=%s status=%s code=%s duration_ms=%d first_token_ms=%s",
                 turn.request_id, "interrupted" if interrupted else "failed", code,
@@ -142,8 +173,9 @@ def persisted_chat_response(turn, agent, chat_stream, usage_payload,
             )
 
         async def produce():
-            nonlocal controller
+            nonlocal controller, routing
             profile_token = active_model_profile.set(model_profile)
+            cache_token = begin_cache_turn()
             metering_token = None
             deadline_scope = None
             admitted = False
@@ -163,6 +195,7 @@ def persisted_chat_response(turn, agent, chat_stream, usage_payload,
 
             try:
                 try:
+                    await journal.open()
                     controller = await turn.start_run()
                     if run_admission is not None:
                         # Run 已提交、模型尚未发送；Redis 准入和预算预留先在此完成。
@@ -172,8 +205,9 @@ def persisted_chat_response(turn, agent, chat_stream, usage_payload,
                         )
                         admitted = True
                     # 所有同步 Memory 与异步 Agent 请求继承同一 Run 身份。
+                    routing = RunRoute(model_profile, controller.check_active) if model_profile else None
                     metering_token = active_metered_run.set(MeteredRun(
-                        turn.run_id, turn.owner_id, trace_id,
+                        turn.run_id, turn.owner_id, trace_id, routing,
                     ))
 
                     async def on_step():
@@ -182,27 +216,44 @@ def persisted_chat_response(turn, agent, chat_stream, usage_payload,
                         await turn.record_step(step)
 
                     deadline_scope = asyncio.timeout(controller.limits.timeout_seconds)
-                    async with deadline_scope:
-                        result = await chat_stream(
-                            message=turn.user_content, user_id=str(turn.owner_id),
-                            session_id=str(turn.session_id), agent=agent,
-                            on_token=on_token, callbacks=[usage], on_activity=on_activity,
-                            run_controller=controller, on_step=on_step,
-                        )
+                    # 只从已鉴权、已持久化的 Run 颁发权限，工具参数和历史消息不能更改归属。
+                    tools = ToolSession(controller, turn.session_id, permissions_for(turn.owner_id),
+                                        append_tool_event)
+                    tools_token = active_tools.set(tools)
+                    try:
+                        async with deadline_scope:
+                            result = await chat_stream(
+                                message=turn.user_content, user_id=str(turn.owner_id),
+                                session_id=str(turn.session_id), agent=agent,
+                                on_token=on_token, callbacks=[usage], on_activity=on_activity,
+                                run_controller=controller, on_step=on_step,
+                            )
+                            if tools.audit_failed:
+                                raise RuntimeError("工具审计失败")
+                    finally:
+                        active_tools.reset(tools_token)
                     controller.check_active()
                     status, answer = result[:2]
+                    check_output(answer or "")
+                    if status == "done":
+                        await release(guard.finish())
                     memory_status = result[2] if len(result) > 2 else "unknown"
                 except asyncio.CancelledError:
+                    if routing is not None:
+                        routing.revoke()
                     # A model that propagates cancellation has not confirmed checkpoint cleanup.
                     with anyio.CancelScope(shield=True):
                         await record_failure("CHECKPOINT_RECOVERY_REQUIRED", partial, True)
                         await finalize_admission()
-                    await queue.put(("error", {
-                        "code": "CHECKPOINT_RECOVERY_REQUIRED",
-                        "message": "生成异常中断，请使用新会话或先核对上下文。",
-                    }))
+                    journal.deliver("error", {"code": "CHECKPOINT_RECOVERY_REQUIRED",
+                                              "message": GATEWAY_ERROR_MESSAGES["CHECKPOINT_RECOVERY_REQUIRED"]})
                     return
                 except Exception as exc:
+                    if routing is not None:
+                        routing.revoke()
+                    if isinstance(exc, GuardrailViolation):
+                        logger.warning("chat_guard request_id=%s stage=output reason=%s", turn.request_id, exc.reason)
+                        journal.pending = ""
                     if isinstance(exc, RunLimitError):
                         code = exc.code
                     elif isinstance(exc, GraphRecursionError):
@@ -221,13 +272,15 @@ def persisted_chat_response(turn, agent, chat_stream, usage_payload,
                         code, message = failure or (
                             "GENERATION_FAILED", "生成回复失败，请使用新的 request_id 重试。"
                         )
-                    logger.exception("Chat generation failed; request_id=%s code=%s", turn.request_id, code)
-                    await record_failure(code, partial)
+                    # SDK 异常正文可能含上游响应或用户输入，只记录稳定分类。
+                    logger.error("Chat generation failed; request_id=%s code=%s", turn.request_id, code)
+                    await record_failure(code, "" if isinstance(exc, GuardrailViolation) else partial)
                     await finalize_admission()
-                    await queue.put(("usage", usage_payload(usage)))
-                    await queue.put(("error", {"code": code, "message": message}))
+                    journal.deliver("error", {"code": code, "message": message})
                     return
 
+                if routing is not None:
+                    routing.revoke()
                 if status not in {"done", "stopped"}:
                     raise ValueError("Unexpected chat terminal status")
                 # Cancellation converted to 'stopped' by the agent must still be persisted.
@@ -240,16 +293,18 @@ def persisted_chat_response(turn, agent, chat_stream, usage_payload,
                         "answer", "completed" if status == "done" else "stopped",
                         "回答已生成" if status == "done" else "回答已停止",
                     )
-                    await queue.put(("agent_step", answer_event))
+                    await journal.flush(answer_event)
                     memory_event = await turn.append_event(
                         "memory", "failed" if memory_status == "failed" else
                         "skipped" if memory_status in {"skipped", "unknown"} else "completed",
                         {"saved": "记忆已保存", "unchanged": "记忆无变更", "failed": "记忆保存失败",
                          "skipped": "本轮无需保存记忆", "unknown": "记忆状态未知"}.get(memory_status, "记忆状态未知"),
                     )
-                    await queue.put(("agent_step", memory_event))
-                    await turn.finish("completed" if status == "done" else "stopped", answer or "",
-                                      memory_status=memory_status)
+                    await journal.flush(memory_event)
+                    await journal.finish(usage_payload(usage), "completed" if status == "done" else "stopped",
+                                         answer or "", memory_status=memory_status)
+                    if status == "done" and memory_status != "failed":
+                        publish_cache_turn(answer)
                     if status == "stopped":
                         # rollback() expires the ORM instance used by terminal_event.
                         await turn.db.refresh(turn.assistant)
@@ -258,41 +313,43 @@ def persisted_chat_response(turn, agent, chat_stream, usage_payload,
                     completed_event = terminal_event(turn)
                     # 先结算和清理，再发 SSE 终止事件；断线不能打断已确认终态的清理。
                     await finalize_admission()
-                await queue.put(("usage", usage_payload(usage)))
-                await queue.put(completed_event)
+                journal.deliver(*completed_event)
                 logger.info(
                     "chat_gateway request_id=%s status=%s duration_ms=%d first_token_ms=%s",
                     turn.request_id, status, int((time.monotonic() - started_at) * 1000),
                     int((first_token_at - started_at) * 1000) if first_token_at else "missing",
                 )
             except Exception:
-                logger.exception("Saving chat result failed; request_id=%s", turn.request_id)
+                logger.error("Saving chat result failed; request_id=%s", turn.request_id)
                 with anyio.CancelScope(shield=True):
                     try:
                         await turn.db.rollback()
                         await record_failure("CHECKPOINT_RECOVERY_REQUIRED", partial, True)
                         await finalize_admission()
                     except Exception:
-                        logger.exception("Could not mark interrupted request_id=%s", turn.request_id)
-                await queue.put(("error", {"code": "SAVE_FAILED", "message": "保存对话失败，执行结果待核对；请勿直接重复生成。"}))
+                        logger.error("Could not mark interrupted request_id=%s", turn.request_id)
+                journal.deliver("error", {"code": "SAVE_FAILED", "message": "保存对话失败，执行结果待核对，请勿直接重复生成。"})
             finally:
                 if admitted:
                     await finalize_admission()
                 if metering_token is not None:
                     active_metered_run.reset(metering_token)
+                end_cache_turn(cache_token)
                 active_model_profile.reset(profile_token)
 
         producer = asyncio.create_task(produce())
         try:
             yield ": connected\n\n"
             while True:
-                name, payload = await queue.get()
-                yield encode_event(name, payload)
+                name, payload, cursor = await queue.get()
+                yield encode_event(name, payload, cursor)
                 if name in {"done", "stopped", "error"}:
                     break
         finally:
             # Also runs when the client disconnects, before the DB and execution lock close.
             if not producer.done():
+                if routing is not None:
+                    routing.revoke()
                 producer.cancel()
             with anyio.CancelScope(shield=True):
                 try:
@@ -302,5 +359,5 @@ def persisted_chat_response(turn, agent, chat_stream, usage_payload,
 
     return StreamingResponse(
         replay() if turn.replayed else stream(), media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
+        headers=HEADERS if turn.replayed else {**HEADERS, "X-Chat-Stream-ID": f"{turn.assistant_id}:0"},
     )
